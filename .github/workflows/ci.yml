@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      slow:
+        description: "Also run the slow tests"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "${{ matrix.python-version }}"
+      - name: Install
+        run: python -m pip install -e '.[test]'
+      - name: Lint
+        run: ruff check yagds tests scripts
+      - name: Tests
+        env:
+          SLOW: ${{ inputs.slow }}
+        run: |
+          marker="not slow"
+          if [ "$SLOW" = "true" ]; then marker=""; fi
+          python -m pytest -q -n 4 -m "$marker"

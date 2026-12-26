@@ -1,0 +1,13 @@
+[Unit]
+Description=yagds Google Drive sync daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/yagds run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yagds"
+version = "1.0.0"
+description = "Two-way Google Drive sync for Linux: a command-line tool and a background daemon"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "JuanDelPueblo" }]
+requires-python = ">=3.12"
+dependencies = [
+    "click>=8.0",
+    "httpx>=0.24",
+    "pyyaml>=6.0",
+]
+keywords = ["google-drive", "sync", "daemon", "cli"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: No Input/Output (Daemon)",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Archiving :: Mirroring",
+    "Topic :: Utilities",
+]
+
+[project.optional-dependencies]
+socks = ["httpx[socks]>=0.24"]
+test = ["pytest", "pytest-xdist", "ruff"]
+
+[project.urls]
+Homepage = "https://github.com/JuanDelPueblo/yagds"
+Issues = "https://github.com/JuanDelPueblo/yagds/issues"
+
+[project.scripts]
+yagds = "yagds.app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["yagds*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: timing-sensitive tests that fail on loaded shared machines; CI skips them",
+]
+
+[tool.ruff.lint]
+select = ["F"]
