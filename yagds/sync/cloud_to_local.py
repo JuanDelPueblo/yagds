@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from ..core.config import MTIME_TOLERANCE, is_excluded_file, is_temp_download_file
 from .fswatcher import remove_local_item
-from ..drive.client import LocalFileModifiedError, NotFoundError
+from ..drive.client import NotFoundError
+from .permissions import AccessPreservationError, replace_preserving_access
 from ..drive.poller import outside_synced_area, parent_ids, process_resources, resolve_parent_node
 from ..core.models import (
     CloudDelete,
@@ -38,7 +39,7 @@ from ..core.models import (
 
 from .base import LMOVE_PREFIX, DownloadObsolete, RetryLater, Work, _cl_row, is_vacated_name, logger
 from .conflicts import ConflictResolver, local_differs_from_synced
-from .fsops import _remove_temps, fs_state, fsync_dir, local_presence, move_to_trash, place_no_replace
+from .fsops import _remove_temps, fs_state, fsync_dir, local_presence, move_to_trash, place_no_replace, trash_failure
 from .kept import KeptMixin
 from .gdlink_add import copy_pending, match_untracked_link
 from .gdocs import is_link_file_name, resource_props
@@ -339,7 +340,7 @@ class ModifyLocalReg(Work):
         if not local_path:
             return
         p = Path(local_path)
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             return  # gone locally; the local delete path handles it
         if ctx.ignore_matcher.rules_match(p):
             # it matches the ignore
@@ -456,9 +457,7 @@ class ModifyLocalReg(Work):
             if self.kwargs.get("local_copy_of") != copied:
                 await asyncio.to_thread(ctx.keep_local_copy, p)
                 self.kwargs["local_copy_of"] = copied
-            expected = copied
-        else:
-            expected = (st.st_mtime_ns, st.st_size, st.st_ino)
+            st = st_now
 
         replaced: Dict[str, os.stat_result] = {}
 
@@ -468,12 +467,16 @@ class ModifyLocalReg(Work):
                 # were in flight: run again at its new place.
                 src.unlink(missing_ok=True)
                 raise RetryLater(f"{dst} was moved or renamed during the download")
-            if expected is not None:
-                cur = dst.stat()
-                if (cur.st_mtime_ns, cur.st_size, cur.st_ino) != expected:
-                    raise LocalFileModifiedError(f"{dst} changed locally during the download")
-            replaced["st"] = os.stat(src)  # as in AddLocalItem
-            os.replace(src, dst)
+            try:
+                replaced["st"] = replace_preserving_access(src, dst, st)
+            except AccessPreservationError as exc:
+                ctx.halt_for_access(node_id, dst, exc)
+                src.unlink(missing_ok=True)
+                raise
+            except Exception:
+                # A partially prepared download may no longer be writable on retry.
+                src.unlink(missing_ok=True)
+                raise
             fsync_dir(dst.parent)
 
         prog = ProgressItem(node_id=node_id, name=p.name, direction="download", total_bytes=latest.cl_size or 0,
@@ -482,10 +485,12 @@ class ModifyLocalReg(Work):
         try:
             async with ctx.transfer_semaphore:
                 await ctx.client.download_file(
-                    cl_item=latest, dest_path=p,
+                    cl_item=latest, dest_path=p, private=True,
                     account_email=ctx.account.email, progress_cb=ctx.progress_cb(prog), place=_place,
                     props=resource_props(ctx.db, latest.cl_id),
                 )
+        except AccessPreservationError:
+            return
         except OSError:
             if ctx.get_fs_path(node_id) != local_path:
                 raise RetryLater(f"{p} was moved or renamed during the download")
@@ -558,7 +563,7 @@ class RemoveLocalItem(Work):
                 p = Path(local_path)
                 res = ctx.apply_cloud_delete(node_id, p)
                 if res.failed:
-                    raise OSError(f"could not move {', '.join(str(f) for f in res.failed[:3])} to the trash")
+                    raise trash_failure(res.failed[0])
                 if res.kept:
                     ctx.note_kept(ctx.kept_area(node_id) or node_id, res.kept)
                 else:
@@ -631,7 +636,7 @@ class RemoveLocalItem(Work):
             # the rows so the delete is applied again later (sync_now, resume
             # or the periodic re-apply) instead of the next scan taking the
             # file for a new local one and uploading it.
-            raise OSError(f"could not move {', '.join(str(f) for f in res.failed[:3])} to the trash")
+            raise trash_failure(res.failed[0])
         if res.kept:
             ctx.note_kept(ctx.kept_area(node_id) or node_id, res.kept)
         elif not res.upload:

@@ -24,6 +24,7 @@ import logging
 import math
 import os
 import random
+import stat
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -90,15 +91,6 @@ def parse_rfc3339(value: Optional[str]) -> Optional[float]:
 
 
 # --- Exceptions ---
-
-def fsync_file(path: Union[str, Path]) -> None:
-    """Flush a file's data to stable storage."""
-    fd = os.open(str(path), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
 
 class GDClientError(Exception):
     """Base exception for Google Drive client operations."""
@@ -268,15 +260,59 @@ def md5_guarded(path: Union[str, Path], chunk_size: int = LARGE_CHUNK_SIZE) -> s
     return h.hexdigest()
 
 
-def _md5_of_file(path: Path) -> Any:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        while True:
-            block = f.read(LARGE_CHUNK_SIZE)
-            if not block:
-                break
-            h.update(block)
-    return h
+class _Fragment:
+    """Keep the same single-link file across range requests and placement."""
+
+    def __init__(self, path: Path, private: bool):
+        self.path = path
+        self.private = private
+        self.identity = None
+
+    def check(self, st):
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or (self.identity is not None and not os.path.samestat(st, self.identity))):
+            raise LocalFileModifiedError(f"Unsafe download fragment: {self.path}")
+        self.identity = st
+
+    def opener(self, path, flags):
+        # Truncating on open would already damage a hard-linked file before
+        # fstat could reject it. Check the descriptor before any mutation.
+        options = (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK
+        if flags & os.O_CREAT:
+            if self.identity is None:
+                options |= os.O_EXCL
+            else:
+                options &= ~os.O_CREAT
+        fd = os.open(path, options, 0o600 if self.private else 0o666)
+        try:
+            self.check(os.fstat(fd))
+            if self.private and stat.S_IMODE(self.identity.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            if flags & os.O_TRUNC:
+                os.ftruncate(fd, 0)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def digest(self):
+        h = hashlib.md5()
+        with open(self.path, "rb", opener=self.opener) as stream:
+            for block in iter(lambda: stream.read(LARGE_CHUNK_SIZE), b""):
+                h.update(block)
+        return h
+
+    def flush(self, mtime):
+        fd = self.opener(self.path, os.O_RDONLY)
+        try:
+            if mtime > 0:
+                try:
+                    os.utime(fd, (time.time(), mtime))
+                except OSError:
+                    pass
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _drop_other_fragments(folder: Path, cl_id: str, keep: Path) -> None:
@@ -1203,11 +1239,14 @@ class GDClient:
         progress_cb: Optional[Callable[[int, int], None]] = None,
         place: Optional[Callable[[Path, Path], None]] = None,
         props: Optional[Dict[str, Any]] = None,
+        private: bool = False,
     ) -> Path:
         """Download a cloud item to dest_path through a temp file.
 
         `props` is the cached resource of a Google file: its webViewLink goes
-        into the link file.
+        into the link file. Set `private` when replacing an existing file so
+        its contents remain owner-only until the placement callback applies
+        the original access permissions.
 
         Content streams in YAGDS_DOWNLOAD_CHUNK_SIZE pieces into the hidden
         sibling `.~<cl_id>-<part>.yagdsdl` (yagds.transfers: the part is
@@ -1234,14 +1273,21 @@ class GDClient:
                                                cl_item.cl_mtime)
         _drop_other_fragments(dest.parent, cl_item.cl_id, temp_path)
 
+        fragment = _Fragment(temp_path, private)
+        try:
+            existing = temp_path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            fragment.check(existing)
+
         if is_google:
             temp = temp_path
             try:
-                temp.write_bytes(link_file_content(link_url(cl_item.cl_id, props), cl_item.cl_id,
-                                                   account_email))
-                if cl_item.cl_mtime > 0:
-                    os.utime(temp, (time.time(), cl_item.cl_mtime))
-                await asyncio.to_thread(fsync_file, temp)
+                with open(temp, "wb", opener=fragment.opener) as stream:
+                    stream.write(link_file_content(link_url(cl_item.cl_id, props), cl_item.cl_id, account_email))
+                await asyncio.to_thread(fragment.flush, cl_item.cl_mtime)
+                fragment.check(temp.lstat())
                 placer(temp, dest)
             finally:
                 if temp.exists():
@@ -1257,20 +1303,18 @@ class GDClient:
         expected_md5 = (cl_item.cl_checksum or "").lower().removeprefix("md5:")
         offset = 0
         hasher = hashlib.md5()
-        if temp_path.exists():
-            existing = temp_path.stat().st_size
-            if existing == 0 or (total_expected and existing > total_expected):
+        if existing is not None:
+            if existing.st_size == 0 or (total_expected and existing.st_size > total_expected):
                 temp_path.unlink(missing_ok=True)
+                fragment.identity = None
             else:
-                # A fragment of this very version (its name says so): count
-                # what it holds and resume after it. Plain reads
-                # (the fragment is ours; local files are guarded elsewhere).
-                hasher = await asyncio.to_thread(_md5_of_file, temp_path)
-                offset = existing
+                hasher = await asyncio.to_thread(fragment.digest)
+                offset = existing.st_size
                 if total_expected and offset == total_expected and expected_md5 \
                         and hasher.hexdigest().lower() != expected_md5:
                     logger.info("Discarding the complete but unverified fragment %s", temp_path.name)
                     temp_path.unlink(missing_ok=True)
+                    fragment.identity = None
                     offset, hasher = 0, hashlib.md5()
                 elif offset:
                     logger.info("Resuming the download of %s from byte %d", cl_item.cl_name, offset)
@@ -1318,7 +1362,7 @@ class GDClient:
                 offset, hasher = 0, hashlib.md5()  # the whole body came back: start over
             mode = "ab" if offset > 0 else "wb"
             try:
-                with open(temp_path, mode) as f:
+                with open(temp_path, mode, opener=fragment.opener) as f:
                     async for chunk in resp.aiter_bytes(chunk_size):
                         await asyncio.to_thread(f.write, chunk)
                         hasher.update(chunk)
@@ -1347,12 +1391,7 @@ class GDClient:
             raise ChecksumMismatchError(
                 f"Size mismatch downloading {cl_item.cl_name}: got {offset} bytes, Drive reports {total_expected}")
 
-        if cl_item.cl_mtime > 0:
-            try:
-                os.utime(temp_path, (time.time(), cl_item.cl_mtime))
-            except OSError:
-                pass
-        # The bytes must be on disk before the file is placed and recorded.
-        await asyncio.to_thread(fsync_file, temp_path)
+        await asyncio.to_thread(fragment.flush, cl_item.cl_mtime)
+        fragment.check(temp_path.lstat())
         placer(temp_path, dest)
         return dest

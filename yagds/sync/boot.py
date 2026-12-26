@@ -22,6 +22,7 @@ from ..core.models import (
 from ..drive.poller import is_stale, parent_ids, process_resources, resolve_deferred, resolve_parent_node, resource_from_file
 
 from .base import STATE_PREF_LISTED, logger
+from .fsops import require_trash
 
 
 class BootMixin:
@@ -82,12 +83,18 @@ class BootMixin:
         async with self._lock():
             await self._start_locked()
 
-    async def _start_locked(self) -> None:
+    async def _start_locked(self, *, reauth: bool = False) -> None:
         """start() with the start lock held. My Drive's root is virtual and
         DB-only; only folders configured in config.yaml are mounted."""
         if self.client.auth_manager and self.account.id and self.client.auth_manager.is_auth_invalid(self.account.id):
             self._on_auth_failed(Exception("stored login was rejected earlier"))
             return
+        if self.yaml_config:
+            for folder in self.yaml_config.folders.values():
+                require_trash(folder)
+        # Suspension cancels transfers but leaves watches active. Startup skips
+        # mounted folders, so recover edits whose events were already consumed.
+        mounted = [top for top in self.ext_tops() if self.top_live(top)] if reauth else []
         self.start_watch_loops()
         self.reconcile_intents()
         self.suspended = False
@@ -120,6 +127,11 @@ class BootMixin:
             self.ready = True
             self.state = "syncing"
             await self.mount_tops()
+            for top in mounted:
+                if top in self.ext_adopting or not self.top_live(top):
+                    continue
+                if await self.scan_and_wait(top):
+                    self.get_changer_work(top, is_dir=True).new_op(CloudRefresh(recursive=True))
             self.requeue_local_moves()
             self.apply_pending_choices()
             self.reask_kept_files()
@@ -278,13 +290,13 @@ class BootMixin:
         await self.handle_cloud_updates.replay_deferred()
 
     async def resume_after_reauth(self, account: Account) -> None:
-        self.account = account
-        self.client.reset_auth()
-        self.suspended = False
-        for n in self.db.list_notices():
-            if n.error_type == "REAUTHENTICATE":
-                self.db.dismiss_notice(n.notice_id)
-        await self.start()
+        async with self._lock():
+            self.account = account
+            self.client.reset_auth()
+            for n in self.db.list_notices():
+                if n.error_type == "REAUTHENTICATE":
+                    self.db.dismiss_notice(n.notice_id)
+            await self._start_locked(reauth=True)
         await self.handle_cloud_updates.replay_deferred()
 
     async def stop(self) -> None:

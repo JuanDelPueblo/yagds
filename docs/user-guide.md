@@ -172,6 +172,8 @@ If Google asks you to sign in again, run `yagds account add --browser` with the 
 - **Missing or empty folder alert:** Check that the folder exists on your computer (and that its drive is plugged in or mounted) and still has its files. Then run `yagds error retry-all`. yagds never recreates a missing synced folder automatically.
 - **Sign-in expired:** Run `yagds account add --browser` again using the same Google account.
 - **Configuration error on startup:** Open `~/.config/yagds/config.yaml` and check for typos, indentation mistakes, unknown keys, duplicate remote folders, relative local paths, or two synced folders that overlap.
+- **Sync won't start because trash is unavailable.** Every configured folder needs writable trash on its filesystem. Run `yagds error list` to find the affected path. On a separate drive, ask an administrator to create the indicated `.Trash-<uid>` directory at the drive's mount point. The account running yagds must own it and have exclusive access (mode `0700`). Restart yagds after fixing access.
+- **A folder paused after a Drive update.** If yagds can't preserve a file's permissions, it leaves the original in place and pauses only that folder mapping. Run `yagds error list` to identify the file. Check that the account running yagds can apply the same owner, group and access control list to the replacement, then restart yagds.
 - **Viewing recent logs:** When running under systemd, run `journalctl --user -u yagds.service` to see recent messages and errors.
 - **Uninstalling:** Run `make uninstall` from the repository folder to remove yagds and the background service. Your synced files and `~/.config/yagds/` remain intact.
 

@@ -15,6 +15,16 @@ python -m pytest -q -n 4 tests/e2e/
 
 Set `YAGDS_KEEP_TMP=1` to keep the session temporary directory after a run for inspection.
 
+## Optional local checks
+
+Run the [large library benchmark](benchmark.md) to measure local indexing and restart costs. To inspect six suspected differences between the simulator and Google Drive, run the following command from the repository root.
+
+```sh
+.venv/bin/python scripts/probe_fake_drive.py
+```
+
+Each line reports a separate local observation and how to compare it with Drive. These probes require no credentials and cannot establish live behavior.
+
 ## Unit tests (`tests/unit/`)
 
 - `tests/unit/app/`: IPC server, CLI surface, offline command limits, and loopback OAuth login.

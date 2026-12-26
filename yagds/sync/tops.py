@@ -22,7 +22,10 @@ from ..drive.poller import MAIN_TOP, cloud_item_from_file, resource_from_file
 
 from .base import HOLD_PREFIX, LMOVE_PREFIX, STATE_PREF_ROOT_ID, Work, logger
 from .ext_tops import ExtTopsMixin
-from .fsops import local_presence
+from .fsops import local_presence, require_trash
+
+
+ACCESS_NOTICE = "ACCESS_PRESERVATION_FAILED"
 
 
 class MountTopGDItem(Work):
@@ -165,6 +168,11 @@ class TopsMixin(ExtTopsMixin):
 
     async def mount_tops(self) -> None:
         """Start-up: mount every configured mapped folder not already mounted or adopting."""
+        # A new daemon retries paused mappings. Reauthentication uses the
+        # existing context and must leave the administrator's pause in place.
+        for notice in self.db.list_notices():
+            if notice.error_type == ACCESS_NOTICE and notice.node_id not in self.access_halted:
+                self.db.dismiss_notice(notice.notice_id)
         for top in self.ext_tops():
             if top in self.ext_adopting:
                 continue
@@ -202,6 +210,9 @@ class TopsMixin(ExtTopsMixin):
             return not self.root_path.is_dir() or self._root_guard_trips()
         if not self.is_ext_top(top):
             return True
+        if top in self.access_halted:
+            self.ext_halted.add(top)
+            return True
         what = f"{self.ext_title(top)} (custom location)"
         base = self.top_base_path(top)
         if base is None:
@@ -223,21 +234,32 @@ class TopsMixin(ExtTopsMixin):
         self.ext_halted.discard(top)
         return False
 
-    def _halt_watched_base(self, top: int, base: Path) -> None:
-        w = self.fswatcher
-        key = w._base_key(base)
-        if key not in w._base_paths:
-            return
-        if self.is_ext_top(top) and not key.is_symlink() and w.base_present(key):
-            return
-        w.drop_base(key)
+    @property
+    def access_halted(self) -> Set[int]:
+        return self.__dict__.setdefault("_access_halted", set())
+
+    def halt_for_access(self, node_id: int, path: Path, exc: OSError) -> None:
+        """Stop this mapping until restart, including already queued transfers."""
+        top = self.top_of(node_id)
+        base = self.top_base_path(top)
+        self.access_halted.add(top)
+        self.ext_halted.add(top)
+        message = (f"Sync paused for {base}. Couldn't preserve access to {path}. "
+                   "Check the file owner, group and access control list, then restart yagds.")
+        logger.error("%s %s", message, exc)
+        if base is not None:
+            self.fswatcher.drop_base(base)
+            self.fswatcher.forget_lost(base)
         for nid in list(self.deletion_tracker._by_node_id):
             if self.top_of(nid) == top:
                 self.deletion_tracker.untrack(nid)
         for nid, wk in list(self.changer_works.items()):
             if self.top_of(nid) == top:
                 for sub in wk._subs.get_all():
-                    sub.cancel()
+                    if sub._task is not asyncio.current_task():
+                        sub.cancel()
+        self.cancel_downloads_under(top)
+        self.add_notice_once(ACCESS_NOTICE, message, path, top)
 
     def mount_top(self, top: int, scan: bool = True) -> bool:
         """Mount a custom-location top: guard first, watch, scan, replay."""
@@ -246,6 +268,14 @@ class TopsMixin(ExtTopsMixin):
         base = self.top_base_path(top)
         if base is None or self.top_halted(top):
             return False
+        # A restored mount may be on a different device than its parent at startup.
+        try:
+            require_trash(base)
+        except OSError as exc:
+            self.ext_halted.add(top)
+            self.add_notice_once("TRASH_UNAVAILABLE", str(exc), base, top, options=["RETRY"])
+            return False
+        self._dismiss_notices("TRASH_UNAVAILABLE", base)
         if not self.fswatcher.add_synced_root(base, top_node_id=top):
             return False
         if scan:

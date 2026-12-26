@@ -87,6 +87,9 @@ class ChangeSyncedItem:
             logger.debug("%s on node %s dropped: the account is paused, suspended or guarded",
                          type(op).__name__, self.synced_id)
             return None
+        # Completion callbacks may still have a changer from before a mapping paused.
+        if self.context.ext_halted and self.context.top_of(self.synced_id) in self.context.ext_halted:
+            return None
         registered = self.context.changer_works.get(self.synced_id)
         if registered is not None and registered is not self:
             return registered.new_op(op)  # this one was released while a caller held it

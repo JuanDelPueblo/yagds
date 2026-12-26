@@ -104,3 +104,135 @@ def test_trash_path_not_a_directory_fails_safely(trash_env):
     f.write_bytes(b"x")
     assert not fsops.move_to_trash(f)
     assert f.read_bytes() == b"x"
+
+
+@pytest.fixture
+def volume(tmp_path, monkeypatch):
+    top = tmp_path / "disk"
+    top.mkdir()
+    share = top / "share"
+    share.mkdir()
+    monkeypatch.setattr(fsops, "_existing_dev", lambda p: -1)
+    monkeypatch.setattr(fsops, "_mount_top", lambda p, dev: top)
+    monkeypatch.setattr(fsops, "is_test_mode", lambda: False)
+    top.chmod(0o555)
+    try:
+        yield top, share
+    finally:
+        top.chmod(0o755)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_admin_provisioned_volume_trash(volume, shared):
+    top, share = volume
+    item = share / "a folder"
+    item.mkdir()
+    (item / "data").write_bytes(b"data")
+    assert not fsops.move_to_trash(item)
+    top.chmod(0o755)
+    if shared:
+        admin = top / ".Trash"
+        admin.mkdir()
+        admin.chmod(0o1777)
+        trash = admin / str(os.getuid())
+    else:
+        trash = top / f".Trash-{os.getuid()}"
+        trash.mkdir(mode=0o700)
+    top.chmod(0o555)
+    assert fsops.move_to_trash(item)
+    assert (trash / "files/a folder/data").read_bytes() == b"data"
+    assert "Path=share/a%20folder" in (trash / "info/a folder.trashinfo").read_text().splitlines()
+
+
+@pytest.mark.parametrize("unsafe", ["owner", "mode", "link", "info", "files"])
+def test_reject_unsafe_volume_trash(volume, monkeypatch, unsafe):
+    top, share = volume
+    item = share / "data"
+    item.write_bytes(b"private")
+    top.chmod(0o755)
+    trash = top / f".Trash-{os.getuid()}"
+    if unsafe == "link":
+        trash.symlink_to(share)
+    else:
+        trash.mkdir(mode=0o700)
+        if unsafe == "mode":
+            trash.chmod(0o777)
+        elif unsafe == "owner":
+            real = os.lstat
+
+            def other_owner(path, *args, **kwargs):
+                st = real(path, *args, **kwargs)
+                if path == trash:
+                    return os.stat_result((*st[:4], st.st_uid + 1, *st[5:]))
+                return st
+
+            monkeypatch.setattr(os, "lstat", other_owner)
+        else:
+            (trash / unsafe).symlink_to(share)
+    top.chmod(0o555)
+    assert not fsops.move_to_trash(item)
+    assert item.read_bytes() == b"private"
+    if unsafe == "owner":
+        assert not list(trash.iterdir())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("edited", [False, True])
+async def test_recheck_pending_deletion_after_provisioning(monkeypatch, edited):
+    from tests.unit.sync.test_soak_regressions import TestSoakRegressions
+    from yagds.core.models import ConflictCase
+    from yagds.sync.cloud_to_local import RemoveLocalItem
+
+    account = TestSoakRegressions()
+    account.setUp()
+    try:
+        nid, path = account._add_synced_file(local_bytes=b"cloud")
+        account.get_file_response = {"id": "cl_note.txt", "trashed": True}
+        top = account.docs_dir.parent
+        monkeypatch.setattr(fsops, "_existing_dev", lambda p: -1)
+        monkeypatch.setattr(fsops, "_mount_top", lambda p, dev: top)
+        monkeypatch.setattr(fsops, "is_test_mode", lambda: False)
+        top.chmod(0o555)
+        trash = top / f".Trash-{os.getuid()}"
+        try:
+            with pytest.raises(OSError, match="administrator") as error:
+                fsops.require_trash(account.docs_dir)
+            assert str(trash) in str(error.value)
+            with pytest.raises(OSError, match="administrator"):
+                await RemoveLocalItem("delete", nid, account.ctx).execute()
+        finally:
+            top.chmod(0o755)
+        assert path.read_bytes() == b"cloud"
+        assert account.db.get_fs_item(nid) and account.db.get_cl_item(nid)
+        if edited:
+            path.write_bytes(b"edits")
+        trash.mkdir(mode=0o700)
+        fsops.require_trash(account.docs_dir)
+        await RemoveLocalItem("delete", nid, account.ctx).execute()
+        if edited:
+            assert path.read_bytes() == b"edits"
+            assert account.db.get_conflict(nid).case == ConflictCase.LOCAL_EDIT_CLOUD_DELETE
+            assert not list((trash / "files").iterdir())
+        else:
+            assert not path.exists()
+            assert (trash / "files" / path.name).read_bytes() == b"cloud"
+            assert account.db.get_fs_item(nid) is None
+    finally:
+        account.tearDown()
+
+
+def test_read_only_shared_trash_uses_private_fallback(volume):
+    top, share = volume
+    top.chmod(0o755)
+    admin = top / ".Trash"
+    admin.mkdir()
+    admin.chmod(0o1777)
+    (admin / str(os.getuid())).mkdir(mode=0o500)
+    trash = top / f".Trash-{os.getuid()}"
+    trash.mkdir(mode=0o700)
+    top.chmod(0o555)
+    item = share / "data"
+    item.write_bytes(b"private")
+    fsops.require_trash(share)
+    assert fsops.move_to_trash(item)
+    assert (trash / "files/data").read_bytes() == b"private"

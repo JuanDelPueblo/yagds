@@ -306,10 +306,13 @@ class SyncEngine:
         except KeyError:
             pass
 
-    async def _start_account(self, ctx: AccountSyncContext) -> None:
+    async def _start_account(self, ctx: AccountSyncContext, *, reauth: bool = False) -> None:
         """One account failing never stops another."""
         try:
-            await ctx.start()
+            if reauth:
+                await ctx.resume_after_reauth(ctx.account)
+            else:
+                await ctx.start()
             if ctx.started:
                 ctx.db.dismiss_notice(self._start_failure_notice_id(ctx.account.id))
         except asyncio.CancelledError:
@@ -359,7 +362,7 @@ class SyncEngine:
             return ctx
         ctx.account = account
         if ctx.suspended or ctx.client.auth_failed or not ctx.started:
-            task = asyncio.create_task(ctx.resume_after_reauth(account))
+            task = asyncio.create_task(self._start_account(ctx, reauth=True))
             self._start_tasks[account.id] = task
         return ctx
 
@@ -493,6 +496,9 @@ class SyncEngine:
             conflict = ctx.db.get_conflict(node_id)
             if not conflict:
                 continue
+            if (ctx.state == "failed" or (ctx.yaml_config and not ctx.started)
+                    or ctx.top_of(node_id) in ctx.ext_halted):
+                raise ValueError("Sync is blocked for this folder. Check yagds error list before resolving conflicts.")
             if res_enum not in ANSWERS_BY_CASE.get(conflict.case, ()):
                 # Not an answer to this case (KEEP_UNSYNC to an edit/edit
                 # conflict, say): refused, the conflict waits as it was.
@@ -591,7 +597,8 @@ class SyncEngine:
             elif (notice.error_type == "TOP_FOLDER_CONTENT_DELETION" and not ctx.started
                   and notice.node_id == SpecialRootID.MAIN.value):
                 asyncio.ensure_future(ctx._reconnect_main())
-            elif (ctx.started and notice.error_type in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION")
+            elif (ctx.started and notice.error_type in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION",
+                                                       "TRASH_UNAVAILABLE")
                   and ctx.is_ext_top(notice.node_id)):
                 # A custom location (sync/ext_tops.py): its own mount, guard first.
                 asyncio.ensure_future(ctx.retry_top(notice.node_id))

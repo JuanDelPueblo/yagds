@@ -10,6 +10,7 @@ import errno
 import hashlib
 import os
 import stat as statmod
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -169,13 +170,16 @@ def _mount_top(p: Path, dev: int) -> Path:
     return cur
 
 
-def _ensure_trash_dirs(trash: Path) -> bool:
+def _ensure_trash_dirs(trash: Path, dev: int, *, private: bool = False) -> bool:
     try:
         for d in (trash, trash / "files", trash / "info"):
             if not d.is_dir():
                 os.makedirs(d, mode=0o700, exist_ok=True)
             st = os.lstat(d)
-            if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISDIR(st.st_mode):
+            if not statmod.S_ISDIR(st.st_mode) or st.st_dev != dev or st.st_uid != os.getuid():
+                return False
+            # Validate the parent before creating anything inside it.
+            if st.st_mode & (0o077 if private else 0o022) or not os.access(d, os.W_OK | os.X_OK):
                 return False
         return True
     except OSError:
@@ -188,7 +192,7 @@ def _trash_dir_for(item: Path, item_dev: int) -> Optional[Tuple[Path, Optional[P
     it). None when no trash on the item's own filesystem can be used."""
     home = _home_trash()
     if _existing_dev(home) == item_dev:
-        return (home, None) if _ensure_trash_dirs(home) else None
+        return (home, None) if _ensure_trash_dirs(home, item_dev) else None
     if is_test_mode():
         return None  # tests never write a trash outside their own XDG_DATA_HOME
     top = _mount_top(item, item_dev)
@@ -198,17 +202,50 @@ def _trash_dir_for(item: Path, item_dev: int) -> Optional[Tuple[Path, Optional[P
         st = os.lstat(admin)
         if statmod.S_ISDIR(st.st_mode) and not statmod.S_ISLNK(st.st_mode) and st.st_mode & statmod.S_ISVTX:
             cand = admin / str(uid)
-            if _ensure_trash_dirs(cand) and os.lstat(cand).st_dev == item_dev:
+            if _ensure_trash_dirs(cand, item_dev, private=True):
                 return cand, top
     except OSError:
         pass
     cand = top / f".Trash-{uid}"
+    return (cand, top) if _ensure_trash_dirs(cand, item_dev, private=True) else None
+
+
+def trash_failure(path: Path) -> OSError:
     try:
-        if _ensure_trash_dirs(cand) and os.lstat(cand).st_uid == uid and os.lstat(cand).st_dev == item_dev:
-            return cand, top
-    except OSError:
-        pass
-    return None
+        dev = path.lstat().st_dev
+    except OSError as exc:
+        return exc
+    home = _home_trash()
+    if _existing_dev(home) == dev:
+        return OSError(f"Check write access and available space in {home} for {path}")
+    top = _mount_top(path, dev)
+    return OSError(f"Check trash on {top}. Ask the administrator to provide "
+                   f"{top / f'.Trash-{os.getuid()}'} owned by UID {os.getuid()} with mode 0700")
+
+
+def require_trash(folder: Path) -> None:
+    """Check both directories before starting watches or applying pending work."""
+    path = folder.resolve()
+    while True:
+        try:
+            dev = path.stat().st_dev
+            break
+        except FileNotFoundError:
+            # A new mapping may be created later. Never create a missing base here.
+            if path == path.parent:
+                raise
+            path = path.parent
+    found = _trash_dir_for(path, dev)
+    if found is None:
+        raise trash_failure(path)
+    trash, _ = found
+    try:
+        for name in ("info", "files"):
+            with tempfile.NamedTemporaryFile(dir=trash / name) as probe:
+                probe.write(b"trash check")
+                probe.flush()
+    except OSError as exc:
+        raise trash_failure(path) from exc
 
 
 def move_to_trash(path: Union[str, Path]) -> bool:
