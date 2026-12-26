@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 from ..core.config import MTIME_TOLERANCE, is_excluded_file, is_temp_download_file
 from .fswatcher import remove_local_item
 from ..drive.client import NotFoundError
-from .permissions import AccessPreservationError, replace_preserving_access
+from .permissions import replace_preserving_access
 from ..drive.poller import outside_synced_area, parent_ids, process_resources, resolve_parent_node
 from ..core.models import (
     CloudDelete,
@@ -469,10 +469,6 @@ class ModifyLocalReg(Work):
                 raise RetryLater(f"{dst} was moved or renamed during the download")
             try:
                 replaced["st"] = replace_preserving_access(src, dst, st)
-            except AccessPreservationError as exc:
-                ctx.halt_for_access(node_id, dst, exc)
-                src.unlink(missing_ok=True)
-                raise
             except Exception:
                 # A partially prepared download may no longer be writable on retry.
                 src.unlink(missing_ok=True)
@@ -489,8 +485,6 @@ class ModifyLocalReg(Work):
                     account_email=ctx.account.email, progress_cb=ctx.progress_cb(prog), place=_place,
                     props=resource_props(ctx.db, latest.cl_id),
                 )
-        except AccessPreservationError:
-            return
         except OSError:
             if ctx.get_fs_path(node_id) != local_path:
                 raise RetryLater(f"{p} was moved or renamed during the download")

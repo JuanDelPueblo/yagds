@@ -25,6 +25,10 @@ Run the [large library benchmark](benchmark.md) to measure local indexing and re
 
 Each line reports a separate local observation and how to compare it with Drive. These probes require no credentials and cannot establish live behavior.
 
+## Organizing tests
+
+Group unit tests by the component they exercise and end-to-end tests by observable behavior. Extend an existing module when it covers the same subject. Use classes to group related scenarios and fixtures for shared setup. Parameterize variations that follow the same steps. Each case must run independently. Assert outcomes directly when the exact wording of a message is incidental.
+
 ## Unit tests (`tests/unit/`)
 
 - `tests/unit/app/`: IPC server, CLI surface, offline command limits, and loopback OAuth login.
@@ -38,6 +42,7 @@ Each line reports a separate local observation and how to compare it with Drive.
 
 End-to-end tests launch the real `yagds run` command with `config.yaml` folder mappings against `tests/fakedrive/`. They use no in-engine test hooks: only fake Drive faults (`delay`, `corrupt`, HTTP errors) and real `SIGTERM` or `SIGKILL` signals.
 
+- `test_recovery.py` covers interrupted uploads, lost connections, sign-in recovery, file attributes and returning storage.
 - `test_core_safety.py`: First sync, two-way edits and moves, trash-only deletes on both sides, MD5 mismatch retry, no-overwrite download placement, edit/edit conflicts, missing and empty mapped-folder guards, `SIGTERM`/`SIGKILL` crash recovery during delayed downloads, HTTP 503 retry with activity logging, and cloud move-out handling.
 - `test_config_reconciler.py`: Multiple mapped folders with no My Drive root on disk, detaching removed mappings without deleting local files, warning on missing Drive folders without creating them, changing a local path to detach and re-adopt, `id:<drive_id>` disambiguation, `ignore` rules, and non-zero exit on invalid or overlapping `config.yaml`.
 - `test_custom_location_adoption.py`: Adopting populated local directories (linking identical files with no transfer, raising conflicts on differences, uploading/downloading one-sided items, and matching Google Docs link files by ID).

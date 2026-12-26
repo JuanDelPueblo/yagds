@@ -1208,6 +1208,10 @@ class LocalFSWatcher:
                 t.cancel()
         return top
 
+    def remember_missing(self, base: Path, top: int) -> None:
+        """Include folders unavailable at startup in the regular device check."""
+        self._lost[base] = top
+
     def lost_bases(self) -> Dict[Path, int]:
         return dict(self._lost)
 

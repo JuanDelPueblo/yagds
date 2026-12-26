@@ -22,7 +22,6 @@ from ..core.models import (
 from ..drive.poller import is_stale, parent_ids, process_resources, resolve_deferred, resolve_parent_node, resource_from_file
 
 from .base import STATE_PREF_LISTED, logger
-from .fsops import require_trash
 
 
 class BootMixin:
@@ -89,9 +88,6 @@ class BootMixin:
         if self.client.auth_manager and self.account.id and self.client.auth_manager.is_auth_invalid(self.account.id):
             self._on_auth_failed(Exception("stored login was rejected earlier"))
             return
-        if self.yaml_config:
-            for folder in self.yaml_config.folders.values():
-                require_trash(folder)
         # Suspension cancels transfers but leaves watches active. Startup skips
         # mounted folders, so recover edits whose events were already consumed.
         mounted = [top for top in self.ext_tops() if self.top_live(top)] if reauth else []
@@ -105,6 +101,8 @@ class BootMixin:
         try:
             self.fswatcher.start()
             await self.setup_bases()
+            # Catch-up polling must defer changes until each local volume passes its guards.
+            self.ext_halted.update(top for top in self.ext_tops() if not self.fswatcher_watches(top))
             top = self.main_top_id()
             self.poller.polling_add(top)
             asyncio.ensure_future(self.update_quota())

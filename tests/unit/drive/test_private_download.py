@@ -29,64 +29,64 @@ def download(tmp_path):
     return temp, dest, run
 
 
-@pytest.mark.parametrize("private,resume", [(True, False), (True, True), (False, False)])
-def test_fragment_mode_during_write(download, private, resume):
-    temp, dest, run = download
-    if private:
-        dest.write_bytes(b"old")
-        dest.chmod(0o600)
-    if resume:
-        temp.write_bytes(DATA[:3])
-        temp.chmod(0o644)
-    observed = []
-
-    def handler(method, url, headers, body):
-        if resume:
-            assert headers["Range"] == "bytes=3-"
-            assert stat.S_IMODE(temp.stat().st_mode) == 0o600
-            return 206, {}, DATA[3:]
-        return 200, {}, DATA
-
-    def progress(done, total):
-        observed.append(stat.S_IMODE(temp.stat().st_mode))
+class TestDownloadFragments:
+    @pytest.mark.parametrize("private,resume", [(True, False), (True, True), (False, False)])
+    def test_fragment_mode_during_write(self, download, private, resume):
+        temp, dest, run = download
         if private:
-            assert dest.read_bytes() == b"old"
+            dest.write_bytes(b"old")
+            dest.chmod(0o600)
+        if resume:
+            temp.write_bytes(DATA[:3])
+            temp.chmod(0o644)
+        observed = []
 
-    mask = os.umask(0o022)
-    try:
-        run(handler, private=private, progress_cb=progress)
-    finally:
-        os.umask(mask)
-    assert observed == [0o600 if private else 0o644]
-    assert dest.read_bytes() == DATA
-    assert not temp.exists()
+        def handler(method, url, headers, body):
+            if resume:
+                assert headers["Range"] == "bytes=3-"
+                assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+                return 206, {}, DATA[3:]
+            return 200, {}, DATA
 
+        def progress(done, total):
+            observed.append(stat.S_IMODE(temp.stat().st_mode))
+            if private:
+                assert dest.read_bytes() == b"old"
 
-@pytest.mark.parametrize("hardlink", [True, False])
-@pytest.mark.parametrize("when", ["resume", "response", "flush"])
-def test_linked_fragment_cannot_change_another_file(download, hardlink, when):
-    temp, dest, run = download
-    dest.write_bytes(b"original")
-    dest.chmod(0o640)
-    before = dest.stat()
+        mask = os.umask(0o022)
+        try:
+            run(handler, private=private, progress_cb=progress)
+        finally:
+            os.umask(mask)
+        assert observed == [0o600 if private else 0o644]
+        assert dest.read_bytes() == DATA
+        assert not temp.exists()
 
-    def substitute(stage):
-        if stage == when:
-            temp.unlink(missing_ok=True)
-            if hardlink:
-                temp.hardlink_to(dest)
-            else:
-                temp.symlink_to(dest)
+    @pytest.mark.parametrize("hardlink", [True, False])
+    @pytest.mark.parametrize("when", ["resume", "response", "flush"])
+    def test_linked_fragment_cannot_change_another_file(self, download, hardlink, when):
+        temp, dest, run = download
+        dest.write_bytes(b"original")
+        dest.chmod(0o640)
+        before = dest.stat()
 
-    def handler(*args):
-        substitute("response")
-        return 200, {}, DATA
+        def substitute(stage):
+            if stage == when:
+                temp.unlink(missing_ok=True)
+                if hardlink:
+                    temp.hardlink_to(dest)
+                else:
+                    temp.symlink_to(dest)
 
-    substitute("resume")
-    with pytest.raises((LocalFileModifiedError, OSError)) as error:
-        run(handler, private=True, progress_cb=lambda *_: substitute("flush"))
-    if isinstance(error.value, OSError):
-        assert error.value.errno in (errno.EEXIST, errno.ELOOP)
-    assert dest.read_bytes() == b"original"
-    assert dest.stat().st_mode == before.st_mode
-    assert dest.stat().st_mtime_ns == before.st_mtime_ns
+        def handler(*args):
+            substitute("response")
+            return 200, {}, DATA
+
+        substitute("resume")
+        with pytest.raises((LocalFileModifiedError, OSError)) as error:
+            run(handler, private=True, progress_cb=lambda *_: substitute("flush"))
+        if isinstance(error.value, OSError):
+            assert error.value.errno in (errno.EEXIST, errno.ELOOP)
+        assert dest.read_bytes() == b"original"
+        assert dest.stat().st_mode == before.st_mode
+        assert dest.stat().st_mtime_ns == before.st_mtime_ns

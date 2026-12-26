@@ -121,6 +121,8 @@ class BaseWatchMixin:
             await asyncio.sleep(watch_timings().device_poll)
             try:
                 self.check_base_paths()
+                if self.started and not self.is_paused and not self.suspended:
+                    await self.retry_pending_mappings()
             except Exception:
                 logger.warning("Checking the base folders of %s failed", self.account.email, exc_info=True)
 
@@ -215,10 +217,13 @@ class BaseWatchMixin:
             return
         lost = w.lost_bases()
         for base, top in lost.items():
-            if top != main and base.is_dir():
+            if top != main and not base.is_symlink() and base.is_dir():
+                if self.ext_needs_adoption(top):
+                    if self.mount_top(top, scan=False):
+                        self.start_ext_adoption(top)
+                    continue
                 if self.mount_top(top):
                     logger.info("Base folder %s is back; syncing it again", base)
-                    self._dismiss_notices("MISSING_ORIGIN", base)
                     # Cloud changes that could not be applied while it was
                     # gone: brought down now, not at the periodic re-apply.
                     self.get_changer_work(top, is_dir=True).new_op(CloudRefresh(recursive=True))

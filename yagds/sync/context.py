@@ -166,6 +166,7 @@ class AccountSyncContext(
         self._delete_conflict_cloud: Dict[int, Tuple[Optional[str], int]] = {}
         self.delete_answers: Dict[int, Tuple[str, Optional[Tuple[Optional[str], int]]]] = {}
         self._config_dir: Optional[Path] = None
+        self._pending_mappings: Dict[int, tuple[Path, str]] = {}
         self.yaml_config: Any = None
 
     # -- small helpers -----------------------------------------------------------------

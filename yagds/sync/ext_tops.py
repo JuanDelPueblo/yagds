@@ -57,7 +57,7 @@ from ..core.yaml_config import MODE_DOWNLOAD_ONLY, MODE_TWO_WAY, MODE_UPLOAD_ONL
 
 from .base import logger
 from .ext_adopt import adopt_key, run_ext_adoption
-from .fsops import fs_ino
+from .fsops import fs_ino, require_trash
 
 EXT_GONE_NOTICE = "CUSTOM_LOCATION_REMOVED"
 
@@ -310,7 +310,7 @@ class ExtTopsMixin:
         base = self._detach_ext(top)
         self.unsync_subtree_rows(top)
         if base is not None:
-            for kind in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION"):
+            for kind in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION", "TRASH_UNAVAILABLE"):
                 self._dismiss_notices(kind, base)
         logger.info("Custom location %s of %s is no longer synced%s; the local folder and its content are kept "
                     "and nothing was changed in the cloud", base, name, f" ({reason})" if reason else "")
@@ -330,7 +330,7 @@ class ExtTopsMixin:
         # folder above it would take it for a live child and bring it down.
         self.forget_removed(top, {"id": cl.cl_id, "trashed": True} if cl is not None else None)
         if base is not None:
-            for kind in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION"):
+            for kind in ("MISSING_ORIGIN", "TOP_FOLDER_CONTENT_DELETION", "TRASH_UNAVAILABLE"):
                 self._dismiss_notices(kind, base)
         self.add_notice_once(EXT_GONE_NOTICE,
                              f"The folder {name} was deleted in Google Drive. Its custom location {base} is no "
@@ -552,6 +552,10 @@ class ExtTopsMixin:
                 self.unsync_ext_top(top, "removed from config.yaml")
 
         # Add new mappings, apply mode changes, or re-adopt ones whose local path changed.
+        for notice in self.db.list_notices():
+            if notice.error_type == "STORAGE_UNAVAILABLE":
+                self.db.dismiss_notice(notice.notice_id)
+        self._pending_mappings.clear()
         for nid, (target, mode) in desired.items():
             target_real = Path(os.path.realpath(str(target)))
             if self.is_ext_top(nid):
@@ -561,14 +565,24 @@ class ExtTopsMixin:
                     self._apply_ext_mode_change(nid, mode)
                     continue
                 self.unsync_ext_top(nid, "local path changed in config.yaml")
+            self._pending_mappings[nid] = (target, mode)
+        await self.retry_pending_mappings()
+
+    async def retry_pending_mappings(self) -> None:
+        """A first-time mapping has no local database row for the watcher to retry."""
+        for nid, (target, mode) in list(self._pending_mappings.items()):
             try:
+                require_trash(target)
                 await self.add_ext_top(nid, target, mode=mode)
+            except OSError as exc:
+                self.add_notice_once("STORAGE_UNAVAILABLE", f"Waiting for {target}. {exc}", target, nid)
+                continue
             except ExtTopError as exc:
                 logger.warning("Could not map Drive node %s to %s: %s", nid, target, exc)
-                self.add_notice_once(
-                    "CONFIG_ERROR",
-                    f"Could not sync Drive folder to {target}: {exc}",
-                    str(target), nid, options=["DISMISS"])
+                self.add_notice_once("CONFIG_ERROR", f"Could not sync Drive folder to {target}: {exc}",
+                                     str(target), nid, options=["DISMISS"])
+            self._dismiss_notices("STORAGE_UNAVAILABLE", target)
+            self._pending_mappings.pop(nid)
 
     def _apply_ext_mode_change(self, top: int, mode: str) -> None:
         """Update sync flags on an existing mapped folder and its tracked

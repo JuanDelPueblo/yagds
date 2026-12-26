@@ -4,12 +4,15 @@ from scripts.bench_library import benchmark, generate, index, verify
 from yagds.core.db import AccountSyncDB
 
 
-def test_library_smoke(tmp_path, capsys):
-    benchmark(tmp_path, 300)
-    output = capsys.readouterr().out
-    assert output.count("Verified 300 files") == 2
-    assert "Verified 200 files" in output
-    assert output.count("status ") == 3
+def test_library_smoke(tmp_path):
+    results = benchmark(tmp_path, 300)
+    assert {phase: m["files"] for phase, m in results.items()} == {
+        "initial": 300, "restart": 300, "changes": 200,
+    }
+    for measurement in results.values():
+        assert measurement["seconds"] > 0
+        assert measurement["peak_mib"] > 0
+        assert measurement["status_ms"] > 0
 
 
 def test_library_detects_corruption(tmp_path):

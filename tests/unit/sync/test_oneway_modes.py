@@ -10,15 +10,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from yagds.core.db import AccountSyncDB
 from yagds.core.models import (
     CloudItem,
     CloudItemType,
     CloudResource,
     ConflictCase,
     ConflictResolution,
-    FSItem,
-    FSItemType,
     SyncFlag,
 )
 from yagds.core.yaml_config import YagdsConfig
@@ -26,47 +23,7 @@ from yagds.drive.poller import outside_synced_area
 from yagds.sync.cloud_to_local import AddLocalItem, ModifyLocalReg
 from yagds.sync.oneway import UPLOAD_ONLY_NOTICE, is_c2l, is_l2c
 
-
-def _add_synced_file(db: AccountSyncDB, parent_id: int, local_dir: Path, name: str, data: bytes,
-                     cl_id: str, flags: SyncFlag) -> int:
-    p = local_dir / name
-    p.write_bytes(data)
-    st = p.stat()
-    md5 = hashlib.md5(data).hexdigest()
-    nid = db.add_node(parent_id=parent_id, sync_flags=flags)
-    db.add_synced_item(
-        node_id=nid,
-        cl_item=CloudItem(
-            node_id=nid,
-            cl_id=cl_id,
-            cl_name=name,
-            cl_type=CloudItemType.BLOB.value,
-            cl_mtime=st.st_mtime,
-            cl_size=len(data),
-            cl_checksum=md5,
-        ),
-        fs_item=FSItem(
-            node_id=nid,
-            fs_name=name,
-            fs_type=FSItemType.REG.value,
-            fs_mtime=st.st_mtime,
-            fs_size=len(data),
-            fs_ino=f"{st.st_dev}/{st.st_ino}",
-        ),
-    )
-    db.save_cl_resource(
-        CloudResource(
-            cl_id=cl_id,
-            cl_name=name,
-            cl_type=CloudItemType.BLOB.value,
-            cl_mtime=st.st_mtime,
-            cl_size=len(data),
-            cl_checksum=md5,
-            props={"id": cl_id, "name": name, "md5Checksum": md5, "parents": ["top-id"]},
-        ),
-        parent_ids=["top-id"],
-    )
-    return nid
+from .helpers import add_synced_file
 
 
 def test_is_l2c_and_is_c2l_flags() -> None:
@@ -131,7 +88,7 @@ def test_upload_only_blocks_cloud_add_and_posts_notice_once(tmp_path: Path, make
 def test_upload_only_cloud_edit_opens_always_ask_conflict_even_with_keep_cloud_policy(tmp_path: Path, make_ctx) -> None:
     ctx, db, local_top, _unmapped_dir, top_id = make_ctx(SyncFlag.UPLOAD)
     db.set_conflict_resolution({ConflictCase.LOCAL_EDIT_CLOUD_EDIT.value: ConflictResolution.KEEP_CLOUD.value})
-    nid = _add_synced_file(db, top_id, local_top, "doc.txt", b"local", "c-doc", SyncFlag.UPLOAD)
+    nid = add_synced_file(db, top_id, local_top, "doc.txt", b"local", "c-doc", SyncFlag.UPLOAD)
     new_md5 = hashlib.md5(b"cloud-edit").hexdigest()
     db.save_cl_resource(
         CloudResource(
@@ -160,7 +117,7 @@ def test_upload_only_cloud_edit_opens_always_ask_conflict_even_with_keep_cloud_p
 
 def test_upload_only_cloud_delete_and_rename_preserve_local_and_detach(tmp_path: Path, make_ctx) -> None:
     ctx, db, local_top, _unmapped_dir, top_id = make_ctx(SyncFlag.UPLOAD)
-    nid = _add_synced_file(db, top_id, local_top, "keep.txt", b"mine", "c-keep", SyncFlag.UPLOAD)
+    nid = add_synced_file(db, top_id, local_top, "keep.txt", b"mine", "c-keep", SyncFlag.UPLOAD)
     db.delete_cl_resource("c-keep")
 
     queued = []
@@ -176,7 +133,7 @@ def test_upload_only_cloud_delete_and_rename_preserve_local_and_detach(tmp_path:
     assert any(n.error_type == UPLOAD_ONLY_NOTICE for n in db.list_notices())
 
     queued.clear()
-    nid2 = _add_synced_file(db, top_id, local_top, "orig.txt", b"data", "c-orig", SyncFlag.UPLOAD)
+    nid2 = add_synced_file(db, top_id, local_top, "orig.txt", b"data", "c-orig", SyncFlag.UPLOAD)
     db.save_cl_resource(
         CloudResource(
             cl_id="c-orig",
@@ -201,7 +158,7 @@ def test_upload_only_cloud_delete_and_rename_preserve_local_and_detach(tmp_path:
 
 def test_reconcile_config_switches_ext_top_mode_without_losing_detached_rows(tmp_path: Path, make_ctx) -> None:
     ctx, db, local_top, _unmapped_dir, top_id = make_ctx(SyncFlag.UPLOAD)
-    tracked_id = _add_synced_file(db, top_id, local_top, "a.txt", b"a", "c-a", SyncFlag.UPLOAD)
+    tracked_id = add_synced_file(db, top_id, local_top, "a.txt", b"a", "c-a", SyncFlag.UPLOAD)
     detached_id = db.add_node(parent_id=top_id, sync_flags=SyncFlag.UNSYNCED)
     db.add_synced_item(
         node_id=detached_id,

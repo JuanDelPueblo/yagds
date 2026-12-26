@@ -4,7 +4,7 @@ import pytest
 
 from yagds.core.models import ConflictCase, ConflictRecord, ConflictResolution, SyncFlag
 from yagds.sync.engine import SyncEngine
-from .test_oneway_modes import _add_synced_file
+from .helpers import add_synced_file
 
 
 def test_returning_mapping_rechecks_trash(make_ctx, monkeypatch):
@@ -28,7 +28,7 @@ def test_returning_mapping_rechecks_trash(make_ctx, monkeypatch):
 @pytest.mark.parametrize("failed", [True, False])
 async def test_blocked_conflict_does_not_rename_or_clear(make_ctx, tmp_path, failed):
     ctx, db, folder, _, top = make_ctx(SyncFlag.SYNCED)
-    nid = _add_synced_file(db, top, folder, "data", b"edit", "data-id", SyncFlag.SYNCED)
+    nid = add_synced_file(db, top, folder, "data", b"edit", "data-id", SyncFlag.SYNCED)
     db.add_conflict(ConflictRecord(node_id=nid, case=ConflictCase.LOCAL_EDIT_CLOUD_EDIT,
                                    resolution=ConflictResolution.ALWAYS_ASK, path=str(folder / "data"),
                                    cl_id="data-id", message="local edit"))

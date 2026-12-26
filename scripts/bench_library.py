@@ -135,6 +135,7 @@ def benchmark(directory, count):
     client.settings_db.add_account(Account("bench", email="bench@example.invalid"))
     client.close()
     db_path = get_account_db_path("bench", directory)
+    measurements = {}
     for phase in ("initial", "restart", "changes"):
         expected = change(base, manifest) if phase == "changes" else Counter()
         start = perf_counter()
@@ -160,6 +161,8 @@ def benchmark(directory, count):
         with AccountSyncDB("bench", db_path) as db:
             verify(db, base, top, manifest, folders)
         print(f"Verified {len(manifest)} files", flush=True)
+        measurements[phase] = dict(files=len(manifest), seconds=elapsed, peak_mib=peak, status_ms=latency)
+    return measurements
 
 
 def main():

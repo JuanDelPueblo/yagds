@@ -243,7 +243,7 @@ class TestClickCLICommands(unittest.TestCase):
     def test_version_and_completions(self) -> None:
         res_ver = self._invoke(["version"])
         self.assertEqual(res_ver.exit_code, 0)
-        self.assertEqual(res_ver.output.strip(), "yagds 1.1.0")
+        self.assertEqual(res_ver.output.strip(), "yagds 1.2.0")
 
         res_comp = self._invoke(["completions", "bash"])
         self.assertEqual(res_comp.exit_code, 0)

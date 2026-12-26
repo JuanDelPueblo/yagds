@@ -34,6 +34,7 @@ import errno
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
+from .permissions import AccessPreservationError
 from ..drive.client import (
     AuthenticationError,
     BadRequestError,
@@ -126,6 +127,8 @@ def classify(work_class: str, exc: BaseException, transient: Tuple[type, ...] = 
     """The policy for `exc` raised by a work of class `work_class`.
     `transient` are the engine's own retry-later errors (base.RetryLater):
     retried like a changed local file."""
+    if isinstance(exc, AccessPreservationError):
+        return Decision(STOP, LOCAL_PERMISSION, reason="preserve_access")
     if isinstance(exc, UploadsPaused):
         return Decision(PARK, INSUFFICIENT_SPACE, reason="space")
     if isinstance(exc, ReauthRequiredError):
@@ -214,6 +217,9 @@ def notice_message(decision: Decision, work_class: str, name: str, parent: Optio
     if r == "invalid_name":
         return (f"Cannot download {name}: the filename may be too long or contain characters this "
                 f"computer does not allow. It is not synced; rename it in Google Drive, then retry.")
+    if r == "preserve_access":
+        return (f"Couldn't update {name}. Check ownership, permissions and extended attributes, "
+                "then retry this file.")
     if r == "local_permission":
         action = LOCAL_ACTIONS.get(work_class, "change")
         where = f" in {parent}" if parent else ""
