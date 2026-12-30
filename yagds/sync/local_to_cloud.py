@@ -1714,14 +1714,12 @@ class MoveCloudItem(Work):
                 # Never move an item into a folder known to be in the cloud
                 # trash: that folder's delete (coming) decides what is kept.
                 raise RetryLater("destination folder is in the cloud trash")
-            if (dest_res is None and not refetched and ctx.db.get_node(want_parent) is not None
+            # Trashing an ancestor need not produce a change for the
+            # destination itself. Check it before moving a live item into
+            # it so the ancestor's removal can give the item back.
+            if ((dest_res is None or want_parent != mk.get("parent"))
+                    and ctx.db.get_node(want_parent) is not None
                     and ctx.db.get_node(want_parent).parent_id is not None):
-                # Its cached resource is gone: the change feed removed it (a
-                # trash or delete) and that folder's delete may not be
-                # applied yet (a restart replays it). Ask Drive before
-                # moving anything into it (crash sweep: a scan after a kill
-                # in the middle of a give-back found the item "moved" into
-                # a folder already trashed in the cloud).
                 try:
                     dest = await ctx.client.get_file(new_parent_cl)
                 except NotFoundError:

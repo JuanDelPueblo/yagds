@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from yagds.app.dry_run import MetadataClient
+from yagds.app.dry_run import MetadataClient, Progress
 from yagds.core.db import AccountSyncDB
 from yagds.drive.auth import _sign_rs256
 
@@ -43,3 +43,15 @@ def test_service_account_refresh_passes_key_in_memory(monkeypatch):
     monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives", None)
     monkeypatch.setattr(subprocess, "run", openssl)
     assert _sign_rs256(b"data", "key") == "c2lnbmF0dXJl"
+
+
+def test_progress_shows_folder_before_first_checksum(monkeypatch, capsys):
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    progress = Progress()
+    progress.listed(0)
+    progress.show("Listed Drive (5 items)", finish=True)
+    progress.comparing("Chosen", 0)
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Listing Drive (0 items)" in output.err
+    assert output.err.endswith("Comparing Chosen (0 files checked)")

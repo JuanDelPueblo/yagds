@@ -22,6 +22,7 @@ from ..core.models import (
 from ..drive.poller import is_stale, parent_ids, process_resources, resolve_deferred, resolve_parent_node, resource_from_file
 
 from .base import STATE_PREF_LISTED, logger
+from .mapped_listing import MappedListing
 
 
 class BootMixin:
@@ -121,6 +122,13 @@ class BootMixin:
                 except Exception:
                     logger.warning("Catch-up poll failed for %s", self.account.email, exc_info=True)
                 await self.replay_cache()
+                # A mapping added since the first listing may have no
+                # cached ancestors and no changes in the account feed.
+                if self.yaml_config:
+                    listing = MappedListing(self)
+                    await listing.resolve(self.yaml_config.folders)
+                    updates = process_resources(self.db, listing.routes.values())
+                    await self.handle_cloud_updates.handle_batch(updates)
             await self.reconcile_config_folders(self.yaml_config)
             self.ready = True
             self.state = "syncing"

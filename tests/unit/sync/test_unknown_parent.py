@@ -9,6 +9,7 @@ from yagds.core.models import ConflictCase, NodeRemove, NodeUpdate
 from yagds.drive.poller import resource_from_file
 from yagds.sync.base import RetryLater
 from yagds.sync.cloud_to_local import RemoveLocalItem
+from yagds.sync.mapped_listing import MappedListing
 from . import test_soak_regressions as soak
 
 
@@ -44,7 +45,8 @@ async def test_parent_arrives_after_file(account, source, destination, contents,
         await ctx.local_delete_ended(99, ["deleted"], SimpleNamespace(cancelled=False))
     else:
         ctx.client.get_start_page_token = AsyncMock(return_value="fresh")
-        ctx.list_checked = AsyncMock(return_value=([moved] if source == "listed" else [], False))
+        listed = {moved["id"]: moved} if source == "listed" else {}
+        monkeypatch.setattr(MappedListing, "list", AsyncMock(return_value=listed))
         db.list_synced_nodes = Mock(return_value=[(nid, account.docs_id)])
         ctx.get_changer_work = Mock()
         await ctx._on_cloud_resync("root")

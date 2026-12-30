@@ -74,6 +74,8 @@ Authorize your account first. You can preview a sync before the first run or bet
    yagds dry-run
    ```
 
+   The preview lists the contents of the selected Drive folders. Progress on standard error shows the number of Drive items read, then the current folder and the number of local files checked by checksum. When you redirect standard error to a log, yagds prints a summary after the listing and after each folder. Standard output contains only the report.
+
    Each folder lists the proposed operations and totals. Paths are relative to the mapped folder. A move or trash operation identifies the affected side (`LOCAL` or `DRIVE`). Moving a folder counts as one operation. A move between mappings counts once under the source folder, or under the destination if you selected only that folder. A conflict needs a decision. A blocked item cannot sync in that direction or needs attention before syncing.
 
    Files that match count as equal, even on the first sync. yagds compares local file checksums with Drive metadata and matches Google link files by ID. It does not transfer file contents, create folders or save changes to the sync databases.
@@ -83,6 +85,8 @@ Authorize your account first. You can preview a sync before the first run or bet
    ```sh
    systemctl --user start yagds.service
    ```
+
+If you move a file into a folder that was deleted in Drive while yagds was stopped, the preview marks the move as blocked. The next sync keeps the local file and leaves the Drive copy at its original location.
 
 A real sync checks both sides again. Edits after the preview, changes to access permissions or a failed write can affect the result.
 

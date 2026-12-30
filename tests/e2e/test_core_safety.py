@@ -436,7 +436,7 @@ def test_expired_token_recovers_move_and_rename_into_new_folder(isolated_env, fa
     wait_until(lambda: rule.fired == 1)
     wait_for_convergence(root, fake, ALICE, top=ids["__root__"], timeout=15)
     daemon.wait_idle(ALICE)
-    assert any(req.path == "/drive/v3/files" and req.param("q") == "trashed = false"
+    assert any(req.path == "/drive/v3/files" and req.param("q") == f"trashed = false and '{folder}' in parents"
                for req in fake.requests("GET"))
     assert (root / "Archive/moved.txt").read_bytes() == b"alpha"
     assert fake.tree(ALICE, top=ids["__root__"])["Archive/moved.txt"]["id"] == fid
