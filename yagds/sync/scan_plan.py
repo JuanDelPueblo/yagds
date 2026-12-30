@@ -129,6 +129,8 @@ class Plan:
     fates: Dict[int, str] = field(default_factory=dict)
     need_root: bool = False
     reason: str = ""
+    # Include children that moved with a folder and need no move of their own.
+    locations: Dict[int, str] = field(default_factory=dict)
 
     def of(self, kind: str) -> List[Op]:
         return [o for o in self.ops if o.kind == kind]
@@ -485,6 +487,8 @@ def decide(scope: str, scope_node: int, rows: Iterable[Row], entries: Iterable[E
                 # the new folder's inode number (issue #33 review F2).
                 plan.need_root, plan.reason = True, f"{p} is on another inode than recorded"
                 return plan
+
+    plan.locations = loc
 
     # -- 4. fates and operations -------------------------------------------------------------------
     ops: Dict[str, List[Op]] = {k: [] for k in OP_ORDER}

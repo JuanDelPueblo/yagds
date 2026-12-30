@@ -37,21 +37,49 @@ from .models import (
 )
 
 
+def _snapshot(path: Path, dest: sqlite3.Connection) -> None:
+    """Copy an idle database without creating SQLite journal or shared memory files.
+
+    An immutable connection cannot see uncheckpointed transactions. Refuse
+    a pending journal instead of silently using an older sync baseline.
+    """
+    def version():
+        for suffix in ("-wal", "-journal"):
+            try:
+                size = Path(str(path) + suffix).stat().st_size
+            except FileNotFoundError:
+                continue
+            if size:
+                raise ValueError(f"{path.name} has pending changes. Close yagds before previewing.")
+        st = path.stat()
+        return st.st_ino, st.st_size, st.st_mtime_ns
+
+    before = version()
+    source = sqlite3.connect(path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        source.backup(dest)
+    finally:
+        source.close()
+    if before != version():
+        raise ValueError(f"{path.name} changed. Run the preview again.")
+
+
 class SettingsDB:
     """Manages global configuration and registered account identities in settings.db."""
 
-    def __init__(self, db_path: Optional[Union[str, Path]] = None) -> None:
-        self.path = Path(db_path) if db_path else get_settings_db_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Tokens live in this file: keep it private (0600) before SQLite opens it.
-        ensure_private_file(self.path)
+    def __init__(self, db_path: Optional[Union[str, Path]] = None, *, in_memory: bool = False) -> None:
+        self.in_memory = in_memory
+        self.path = Path(db_path or ":memory:") if in_memory else Path(db_path or get_settings_db_path())
+        if not in_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Tokens must be private before SQLite opens the file.
+            ensure_private_file(self.path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self.path),
-            check_same_thread=False,
-            timeout=self.LOCK_WAIT,
-        )
+        self._conn = sqlite3.connect(":memory:" if in_memory else str(self.path),
+                                     check_same_thread=False, timeout=self.LOCK_WAIT)
         self._conn.row_factory = sqlite3.Row
+        if in_memory and db_path:
+            _snapshot(self.path, self._conn)
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -299,14 +327,20 @@ def _account_connect(path: str) -> _AccountConnection:
 class AccountSyncDB:
     """Manages the full sync state, filesystem cache, cloud cache, and choices for an account."""
 
-    def __init__(self, account_id: str, db_path: Optional[Union[str, Path]] = None) -> None:
+    def __init__(self, account_id: str, db_path: Optional[Union[str, Path]] = None, *,
+                 in_memory: bool = False) -> None:
         self.account_id = account_id
-        self.path = Path(db_path) if db_path else get_account_db_path(account_id)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        ensure_private_file(self.path)
+        self.path = Path(db_path or ":memory:") if in_memory else Path(db_path or get_account_db_path(account_id))
+        if not in_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_file(self.path)
         self._lock = threading.RLock()
-        self._conn = _account_connect(str(self.path))
+        self._conn = _account_connect(":memory:" if in_memory else str(self.path))
         self._conn.row_factory = sqlite3.Row
+        if in_memory:
+            self._conn.execute("PRAGMA temp_store = MEMORY")
+            if db_path:
+                _snapshot(self.path, self._conn)
         self._init_schema()
 
     @contextmanager

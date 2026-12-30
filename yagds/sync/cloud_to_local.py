@@ -165,7 +165,7 @@ class AddLocalItem(Work):
         parent_dir = Path(parent_path)
         local_name = ctx.local_name_for(cl_item, parent_dir)
         target = parent_dir / local_name
-        if ctx.ignore_matcher.rules_match(target, is_dir=cl_item.cl_type == CloudItemType.FOLDER.value):
+        if ctx.ignore_matcher.ignores_drive_path(target, is_dir=cl_item.cl_type == CloudItemType.FOLDER.value):
             # its local path matches
             # the ignore rules. Nothing is placed or matched there and the
             # cloud copy is left alone; its flags are not changed, so it
@@ -342,7 +342,7 @@ class ModifyLocalReg(Work):
         p = Path(local_path)
         if p.is_symlink() or not p.is_file():
             return  # gone locally; the local delete path handles it
-        if ctx.ignore_matcher.rules_match(p):
+        if ctx.ignore_matcher.ignores_drive_path(p):
             # it matches the ignore
             # rules now (the scan that stops tracking it has not run yet):
             # not downloaded over; it stops being synced, both copies kept.

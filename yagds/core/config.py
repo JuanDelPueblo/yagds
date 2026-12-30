@@ -336,7 +336,7 @@ def ensure_private_file(path: Path) -> Path:
     return path
 
 
-def get_config_dir(custom_path: Optional[Union[str, Path]] = None) -> Path:
+def get_config_dir(custom_path: Optional[Union[str, Path]] = None, *, create: bool = True) -> Path:
     """Resolve and return configuration directory path, creating it (0700) if necessary."""
     if custom_path:
         base = Path(custom_path).expanduser().resolve()
@@ -344,7 +344,7 @@ def get_config_dir(custom_path: Optional[Union[str, Path]] = None) -> Path:
         base = Path(os.getenv(ENV_CONFIG_DIR, "")).expanduser().resolve()
     else:
         base = Path.home() / ".config" / "yagds"
-    return ensure_private_dir(base)
+    return ensure_private_dir(base) if create else base
 
 
 def get_socket_path(custom_path: Optional[Union[str, Path]] = None) -> Path:

@@ -20,7 +20,6 @@ import secrets
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -131,25 +130,22 @@ def _sign_rs256(data_bytes: bytes, private_key_pem: str) -> str:
     except ImportError:
         pass
 
-    fd, key_path = tempfile.mkstemp()
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as key_file:
-            key_file.write(private_key_pem.encode("utf-8"))
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", key_path],
-            input=data_bytes,
-            capture_output=True,
-            check=True,
-        )
-        return _base64url_encode(proc.stdout)
-    except subprocess.CalledProcessError as exc:
-        raise AuthError(f"OpenSSL signature generation failed: {exc.stderr.decode('utf-8', errors='replace')}") from exc
-    finally:
+    # A token refresh during a dry run must not stage the key on disk.
+    with os.fdopen(os.memfd_create("yagds-key"), "w+b") as key:
+        key.write(private_key_pem.encode("utf-8"))
+        key.seek(0)
+        fd = key.fileno()
         try:
-            os.unlink(key_path)
-        except OSError:
-            pass
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", f"/proc/self/fd/{fd}"],
+                pass_fds=(fd,),
+                input=data_bytes,
+                capture_output=True,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise AuthError(f"OpenSSL signature generation failed: {exc.stderr.decode('utf-8', errors='replace')}") from exc
+        return _base64url_encode(proc.stdout)
 
 
 def parse_redirect(code_or_url: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -370,7 +366,7 @@ class AuthManager:
         config_dir: Optional[Union[str, Path]] = None,
         endpoints: Optional[Endpoints] = None,
     ) -> None:
-        self.config_dir = get_config_dir(config_dir)
+        self.config_dir = get_config_dir(config_dir, create=settings_db is None or not settings_db.in_memory)
         self.settings_db = settings_db or SettingsDB(get_settings_db_path(self.config_dir))
         self.endpoints = endpoints or get_endpoints(self.config_dir)
         self.client_id = client_id or os.getenv(ENV_CLIENT_ID)

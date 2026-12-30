@@ -37,14 +37,15 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from ..core.config import is_excluded_file, is_temp_download_file
 from ..drive.client import LocalFileModifiedError, ReauthRequiredError
 from ..core.models import CloudItemType, FSItemType
 from ..drive.poller import process_resources_async
 
+from .adoption import unsuffixed_name
 from .base import escape_q, logger
 from .cloud_to_local import name_on_disk
 from .gdlink_add import copy_pending, match_untracked_link
+from .gdocs import is_link_file_name
 
 if TYPE_CHECKING:
     from .context import AccountSyncContext
@@ -97,10 +98,8 @@ async def _compare_child(ctx: "AccountSyncContext", parent_id: int, parent_dir: 
         return None
     is_dir = cl.cl_type == CloudItemType.FOLDER.value
     local_name = ctx.local_name_for(cl, parent_dir)
-    if is_excluded_file(local_name) or is_temp_download_file(local_name):
-        return None
     target = parent_dir / local_name
-    if ctx.ignore_matcher.rules_match(target, is_dir=is_dir):
+    if ctx.ignore_matcher.ignores_drive_path(target, is_dir=is_dir):
         return None
     if cl.cl_type == CloudItemType.GOOGLE.value and not os.path.lexists(target):
         # A link file under another name (another client's) that holds
@@ -128,6 +127,42 @@ async def _compare_child(ctx: "AccountSyncContext", parent_id: int, parent_dir: 
     if is_dir:
         return linked, target
     return None
+
+
+async def _compare_numbered(ctx: "AccountSyncContext", parent: int, folder: Path,
+                            stats: AdoptStats) -> None:
+    """Match numbered copies after exact names, before downloads can race the local scan."""
+    remaining = ctx.db.get_cl_children_without_fs(parent)
+    if not remaining:
+        return
+    by_name = {}
+    for node_id, cl in remaining.items():
+        if cl.cl_type != CloudItemType.BLOB.value or ctx.db.get_conflict(node_id):
+            continue
+        name = ctx.local_name_for(cl, folder)
+        if not ctx.ignore_matcher.ignores_drive_path(folder / name):
+            by_name.setdefault(name, []).append(cl)
+    if not by_name:
+        return
+    for name in await asyncio.to_thread(os.listdir, folder):
+        original = unsuffixed_name(name)
+        if original not in by_name or is_link_file_name(name):
+            continue
+        path = folder / name
+        if ctx.ignore_matcher.ignores_drive_path(path) or ctx.db.find_node_by_fs_name(parent, name):
+            continue
+        for cl in by_name[original]:
+            if not ctx.local_can_match(path, cl) or ctx.claimed_by_other(path, cl.node_id):
+                break
+            stats.compared += 1
+            try:
+                linked = await ctx.adopt(parent, name, path, cl.node_id, require_identical=True)
+            except (OSError, LocalFileModifiedError) as exc:
+                logger.info("Could not compare %s during adoption: %s", path, exc)
+                break
+            if linked is not None:
+                stats.linked += 1
+                break
 
 
 async def compare_ext_location(ctx: "AccountSyncContext", top: int) -> AdoptStats:
@@ -182,6 +217,7 @@ async def compare_ext_location(ctx: "AccountSyncContext", top: int) -> AdoptStat
             if cl is not None and ctx.db.get_fs_item(c) is None:
                 groups.setdefault(ctx.local_name_for(cl, folder).casefold(), []).append(c)
         await asyncio.gather(*(same_name(g) for g in groups.values()))
+        await _compare_numbered(ctx, node_id, folder, stats)
     return stats
 
 

@@ -243,7 +243,7 @@ class TestClickCLICommands(unittest.TestCase):
     def test_version_and_completions(self) -> None:
         res_ver = self._invoke(["version"])
         self.assertEqual(res_ver.exit_code, 0)
-        self.assertEqual(res_ver.output.strip(), "yagds 1.2.0")
+        self.assertEqual(res_ver.output.strip(), "yagds 1.3.0")
 
         res_comp = self._invoke(["completions", "bash"])
         self.assertEqual(res_comp.exit_code, 0)
@@ -266,7 +266,7 @@ class TestClickCLICommands(unittest.TestCase):
         import click
         top = sorted(main.commands)
         self.assertEqual(top, [
-            "account", "activity", "completions", "conflict", "error",
+            "account", "activity", "completions", "conflict", "dry-run", "error",
             "run", "status", "sync-now", "version",
         ])
         for removed in ("start", "quit", "pause", "resume", "config", "selective-sync", "ignore-rules"):

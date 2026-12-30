@@ -58,6 +58,45 @@ After editing `config.yaml`, restart the service so your changes take effect:
 systemctl --user restart yagds.service
 ```
 
+## Preview a sync
+
+Authorize your account first. You can preview a sync before the first run or between runs. Both `yagds run` and the systemd service start syncing immediately, whether or not you ran a preview.
+
+1. If yagds is running in a terminal, press `Ctrl+C`. If you use systemd, stop the service.
+
+   ```sh
+   systemctl --user stop yagds.service
+   ```
+
+2. Preview all folders in `config.yaml`.
+
+   ```sh
+   yagds dry-run
+   ```
+
+   Each folder lists the proposed operations and totals. Paths are relative to the mapped folder. A move or trash operation identifies the affected side (`LOCAL` or `DRIVE`). Moving a folder counts as one operation. A move between mappings counts once under the source folder, or under the destination if you selected only that folder. A conflict needs a decision. A blocked item cannot sync in that direction or needs attention before syncing.
+
+   Files that match count as equal, even on the first sync. yagds compares local file checksums with Drive metadata and matches Google link files by ID. It does not transfer file contents, create folders or save changes to the sync databases.
+
+3. Review the results. To start syncing with systemd, run the following command.
+
+   ```sh
+   systemctl --user start yagds.service
+   ```
+
+A real sync checks both sides again. Edits after the preview, changes to access permissions or a failed write can affect the result.
+
+### Preview options
+
+| Command | Result |
+| --- | --- |
+| `yagds dry-run Documents Music` | Limit the report to these `remote` entries in `config.yaml`. |
+| `yagds dry-run Documents --show-equal` | Include the path of each matching file in the text report. |
+| `yagds dry-run Documents --to ~/Documents` | Try one mapping without saving it. An unconfigured Drive folder uses two-way sync. |
+| `yagds --json dry-run` | Print all items, including matches, with totals per folder and overall. |
+
+In JSON, each entry in `folders` includes the mapping, its `mode`, the list of `items` and its `totals`. Each item gives the `action`, affected `side`, relative `path`, move `destination`, item `type`, `reason`, Drive ID (`drive_id`) and size in bytes when available. A failed comparison exits with status 1 and prints an `error` instead of a partial report.
+
 ## Everyday use
 
 If you run yagds as a background service:
@@ -110,7 +149,7 @@ Renaming, moving, or deleting a link file renames, moves, or trashes the matchin
 
 - Add patterns under `ignore` in `config.yaml` using `.gitignore` syntax (for example, `"*.tmp"` or `"build/"`). Quote patterns that start with `*` so YAML reads them as text. Patterns match relative to each synced folder. If a file that already synced later matches a new ignore rule, it stays on both sides and stops syncing.
 - Symbolic links are skipped and never followed. yagds posts an informational alert when it finds one.
-- Common temporary and system metadata files (such as `Thumbs.db`, `.DS_Store`, `desktop.ini`, `*.tmp`, and `*.swp`) are skipped automatically.
+- yagds skips system and temporary names such as `Thumbs.db`, `.DS_Store`, `desktop.ini`, `*.tmp`, `*.swp` and `*~` on both sides. If a folder matches, yagds also skips its contents.
 - Characters that are not allowed in filenames on your computer are replaced with `_` locally while keeping the original name in Google Drive. If two items in the same Google Drive folder share the exact same name, the second one appears locally with `(2)` added.
 
 ## How your files stay safe
