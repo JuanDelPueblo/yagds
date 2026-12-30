@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from tests.conftest import ALICE
 from tests.e2e.daemon import add_account_headless, run_cli
 from tests.e2e.helpers import (
@@ -308,6 +310,7 @@ def test_protected_deletes_and_nested_moves(isolated_env, fake_drive_e2e, daemon
     (root / "sub/other").unlink()
     (root / "sub").rmdir()
     actor.modify(ids["sub/edit"], b"changed in Drive")
+    actor.create_file("draft.tmp", b"ignore", parent=actor.mkdirs("sub", top))
     for name in ("both", "keep"):
         (root / name).write_bytes(b"local change")
     actor.modify(ids["both"], b"remote change")
@@ -325,6 +328,7 @@ def test_protected_deletes_and_nested_moves(isolated_env, fake_drive_e2e, daemon
     daemon.wait_idle(ALICE, cycles=3)
     assert _downloads(fake) == [ids["sub/edit"]]
     assert (root / "sub/edit").read_bytes() == b"changed in Drive"
+    assert not (root / "sub/draft.tmp").exists()
     assert fake.store.files[ids["sub/other"]].explicitly_trashed
     assert not fake.store.files[ids["hide"]].explicitly_trashed
     assert {c["path"] for c in daemon.ipc("get_conflicts")} == {str(root / n) for n in ("both", "keep")}
@@ -408,3 +412,112 @@ def test_upload_only_remote_move_and_delete(isolated_env, fake_drive_e2e, daemon
     assert _trees(report, fake, {"Backup": top}) == after
     assert not _downloads(fake)
     assert fake.tree(ALICE, top)["away"]["id"] == ids["renamed"]
+
+
+def test_offline_rename_and_drive_delete(isolated_env, fake_drive_e2e, daemon):
+    env, fake = isolated_env, fake_drive_e2e
+    root, actor = env.sync_root, fake.actor(ALICE)
+    top = actor.mkdirs("Sync")
+    ids = seed_remote(fake, ALICE, {"before": b"file", "old/": None, "old/child": b"nested",
+                                    "anchor": b"unchanged"}, top=top)
+    write_config(env.yagds_config_dir, {"Sync": root})
+    _add(env, fake)
+    daemon.start()
+    wait_for_convergence(root, fake, ALICE, top=top)
+    daemon.wait_idle(ALICE)
+    daemon.stop()
+    for old, new in [("before", "after"), ("old", "renamed")]:
+        (root / old).rename(root / new)
+        actor.trash(ids[old])
+    report = _preview(env, fake)
+    daemon.start()
+    trash = env.data_home / "Trash/files"
+    wait_until(lambda: (trash / "after").exists() and (trash / "renamed/child").exists())
+    daemon.wait_idle(ALICE, cycles=3)
+    assert (trash / "after").read_bytes() == b"file"
+    assert (trash / "renamed/child").read_bytes() == b"nested"
+    assert set(snapshot_local(root)) == {"anchor"}
+    assert _actions(report) == [
+        ("equal", None, "anchor", None),
+        ("trash", "local", "after", None), ("trash", "local", "renamed", None)]
+    assert report["totals"]["trash"] == 2
+
+
+def test_drive_builtin_exclusions(isolated_env, fake_drive_e2e, daemon):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = seed_remote(fake, ALICE, {"Sync/": None, "Sync/desktop.ini": b"remote",
+                                    "Sync/cache.tmp": b"temp", "Sync/old~/child": b"backup",
+                                    "Sync/regular": b"download"})
+    write_tree(root, {"desktop.ini": b"local"})
+    write_config(env.yagds_config_dir, {"Sync": root})
+    _add(env, fake)
+    report = _preview(env, fake)
+    assert _actions(report) == [("download", "local", "regular", None)]
+    fake.clear_log()
+    daemon.start()
+    wait_until(lambda: (root / "regular").exists())
+    daemon.wait_idle(ALICE, cycles=3)
+    assert set(snapshot_local(root)) == {"desktop.ini", "regular"}
+    assert (root / "desktop.ini").read_bytes() == b"local"
+    assert _downloads(fake) == [ids["Sync/regular"]]
+    assert not daemon.ipc("get_conflicts")
+    actor = fake.actor(ALICE)
+    actor.create_file("later~", b"ignore", parent=ids["Sync"])
+    actor.create_file("later", b"normal", parent=ids["Sync"])
+    wait_until(lambda: (root / "later").exists())
+    daemon.wait_idle(ALICE, cycles=3)
+    assert not (root / "later~").exists()
+
+
+@pytest.mark.parametrize("mode", ["two-way", "download-only", "upload-only"])
+def test_numbered_copies_match_existing_duplicates(isolated_env, fake_drive_e2e, daemon, mode):
+    env, fake = isolated_env, fake_drive_e2e
+    root, actor = env.sync_root, fake.actor(ALICE)
+    top = actor.mkdirs("Sync")
+    second = actor.create_file("x.txt", b"second", parent=top)
+    first = actor.create_file("x.txt", b"first", parent=top)
+    write_tree(root, {"x.txt": b"first", "x (2).txt": b"unrelated"})
+    write_config(env.yagds_config_dir, {"Sync": {"local": root, "mode": mode}})
+    _add(env, fake)
+    if mode == "two-way":
+        # A suffix alone is insufficient evidence that the local file is a copy.
+        assert _actions(_preview(env, fake)) == [
+            ("download", "local", "x (3).txt", None), ("equal", None, "x.txt", None),
+            ("upload", "drive", "x (2).txt", None)]
+    (root / "x (2).txt").write_bytes(b"second")
+    report = _preview(env, fake)
+    before = snapshot_local(root), fake.tree(ALICE, top)
+    fake.clear_log()
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=3)
+    assert (snapshot_local(root), fake.tree(ALICE, top)) == before
+    assert not _downloads(fake)
+    assert not [r for r in fake.requests() if r.path.startswith("/upload/")]
+    assert _actions(report) == [("equal", None, "x (2).txt", None), ("equal", None, "x.txt", None)]
+    assert {i["path"]: i["drive_id"] for i in report["folders"][0]["items"]} == {
+        "x.txt": first, "x (2).txt": second}
+
+
+def test_offline_rename_with_edited_child(isolated_env, fake_drive_e2e, daemon):
+    env, fake = isolated_env, fake_drive_e2e
+    root, actor = env.sync_root, fake.actor(ALICE)
+    top = actor.mkdirs("Sync")
+    ids = seed_remote(fake, ALICE, {"old/": None, "old/edit": b"original", "old/clean": b"clean"}, top=top)
+    write_config(env.yagds_config_dir, {"Sync": root})
+    _add(env, fake)
+    daemon.start()
+    wait_for_convergence(root, fake, ALICE, top=top)
+    daemon.wait_idle(ALICE)
+    daemon.stop()
+    (root / "old").rename(root / "new")
+    (root / "new/edit").write_bytes(b"local edits")
+    actor.trash(ids["old"])
+    report = _preview(env, fake)
+    assert _actions(report) == [
+        ("conflict", None, "new/edit", None), ("trash", "local", "new/clean", None)]
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=3)
+    assert (root / "new/edit").read_bytes() == b"local edits"
+    assert (env.data_home / "Trash/files/clean").read_bytes() == b"clean"
+    assert [c["path"] for c in daemon.ipc("get_conflicts")] == [str(root / "new/edit")]

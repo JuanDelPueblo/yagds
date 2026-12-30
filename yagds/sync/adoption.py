@@ -35,6 +35,12 @@ def matches_blob(cl: CloudItem, digest: str) -> bool:
     return bool(cl.cl_checksum and digest == cl.cl_checksum.lower().removeprefix("md5:"))
 
 
+def unsuffixed_name(local_name: str) -> Optional[str]:
+    """Return the original name for a possible numbered copy such as x (2).txt."""
+    match = _LOCAL_DUP_RE.search(local_name)
+    return local_name[:match.start()] + local_name[match.end():] if match else None
+
+
 class AdoptionMixin:
     """Account context methods for local names and adoption."""
 
@@ -255,8 +261,7 @@ class AdoptionMixin:
     def find_suffixed_copy(self, parent_id: int, local_name: str) -> List[int]:
         """Cloud files a local "name (N).ext" could be the disambiguated copy
         of (placed by an earlier run that died before recording it)."""
-        m = _LOCAL_DUP_RE.search(local_name)
-        if not m:
+        base = unsuffixed_name(local_name)
+        if not base:
             return []
-        base = local_name[:m.start()] + local_name[m.end():]
         return self._same_name_siblings(parent_id, base, CloudItemType.BLOB.value)

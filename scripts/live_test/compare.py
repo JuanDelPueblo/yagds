@@ -7,12 +7,9 @@
 Read-only on both sides. The remote tree comes from scripts/live_test/remote.py
 (yagds's stored login, about.get account check, paging, retries, --qps).
 
-Names yagds excludes (yagds.config.is_temp_download_file, is_excluded_file):
-yagds's in-flight download temp files are skipped. A local item with an
-excluded name is never uploaded, so it is not reported as "only local"; a
-cloud item with such a name is still downloaded (seen against the fake), so it
-is matched like any other and, when absent locally, listed apart instead of
-as "only remote".
+Skip partial downloads and exclude system and temporary names on both
+sides. List excluded Drive items separately, even if a local file has
+the same name.
 
 Matching, folder by folder, the way yagds names local items:
 * a remote item's local name is yagds's: its name (a Google-native file
@@ -219,7 +216,11 @@ class Comparer:
         rep = self.report
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for r in sorted(self.by_parent.get(folder_id, []), key=lambda x: (x["name"], x["id"])):
-            groups.setdefault(self.local_name(r), []).append(r)
+            name = self.local_name(r)
+            if is_excluded_file(name) or is_temp_download_file(name):
+                rep.remote_excluded.append({"path": self._rp(rpath, r), "id": r["id"]})
+                continue
+            groups.setdefault(name, []).append(r)
 
         # Local names that can stand for a group: its own name, "base (n).ext",
         # and the name before yagds's shortening (a long local name uploaded as is).
@@ -268,10 +269,7 @@ class Comparer:
                 loc = taken.get(i)
                 pairs.append((r, loc))
                 rp = self._rp(rpath, r)
-                if loc is None and (is_excluded_file(expected) or is_temp_download_file(expected)):
-                    # yagds's local side ignores this name: absent locally is not a difference.
-                    rep.remote_excluded.append({"path": rp, "id": r["id"]})
-                elif loc is None:
+                if loc is None:
                     rep.only_remote.append({"path": rp, "id": r["id"], "mimeType": r.get("mimeType"),
                                             "expected_local": f"{loc_dir.rel}/{expected}" if loc_dir.rel else expected})
                 else:

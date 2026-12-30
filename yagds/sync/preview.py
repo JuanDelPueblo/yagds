@@ -9,12 +9,11 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
-from ..core.config import is_excluded_file, is_temp_download_file
 from ..core.ignore import index_rule_ignored_trees, resolve_collision_name
 from ..core.models import CloudItem, CloudItemType
 from ..core.yaml_config import MODE_DOWNLOAD_ONLY, MODE_UPLOAD_ONLY
 from ..drive.client import NotFoundError
-from .adoption import matches_blob
+from .adoption import matches_blob, unsuffixed_name
 from .cloud_to_local import cloud_content_differs
 from .context import AccountSyncContext
 from .fsops import require_trash
@@ -83,6 +82,7 @@ class Preview:
         self.reserved = defaultdict(set)
         self.skipped = set()
         self.links = {}
+        self.numbered = defaultdict(list)
 
     def add(self, action: str, path: str, reason: str, cl: CloudItem | None = None,
             side: str | None = None, destination: str | None = None, size: int | None = None,
@@ -141,9 +141,16 @@ class Preview:
             self.ignored, complete = index_rule_ignored_trees(dirs, self.saved.ignore_matcher)
             if not complete:
                 raise ValueError(f"Could not check all ignored files under {self.base} for moves.")
+        adopting = not existing or self.saved.ext_needs_adoption(old.node_id)
         for e in entries:
-            if e.doc_id and not e.ignored and e.path not in self.claimed:
+            if e.ignored or e.path in self.claimed or e.kind != REG:
+                continue
+            if e.doc_id:
                 self.links[parent_of(e.path), e.doc_id] = e
+            if (adopting or not self.download_only) and not is_link_file_name(e.path):
+                original = unsuffixed_name(name_of(e.path))
+                if original:
+                    self.numbered[join(parent_of(e.path), original)].append(e)
         self.folders = {top: ""}
         self.seen = set()
         self.walk(top)
@@ -180,8 +187,11 @@ class Preview:
                 if len(siblings) > 1 and e and e.kind == REG and not e.ignored:
                     digest = self.digest(e)
                     siblings.sort(key=lambda c: not matches_blob(c, digest))
+                # A literal Drive name takes precedence over a numbered copy.
+                candidates = [entry for entry in self.numbered.get(path, ())
+                              if name_of(entry.path) not in groups]
                 for cl in siblings:
-                    sub = self.child(cl, path, self.current.cloud_id_of(parent))
+                    sub = self.child(cl, path, self.current.cloud_id_of(parent), candidates)
                     if sub is not None:
                         self.folders[cl.node_id] = sub
                         queue.append(cl.node_id)
@@ -203,15 +213,14 @@ class Preview:
             self.items[-1].update(source_remote=move["source_remote"], destination_remote=move["destination_remote"])
         return True
 
-    def child(self, cl: CloudItem, path: str, parent_id: str) -> str | None:
+    def child(self, cl: CloudItem, path: str, parent_id: str, candidates: list[Entry]) -> str | None:
         if self.mapped_move(cl):
             return None
         row = self.tracked.get(cl.cl_id)
         if row:
             self.seen.add(row.node_id)
         folder = cl.cl_type == CloudItemType.FOLDER.value
-        if (is_excluded_file(name_of(path)) or is_temp_download_file(name_of(path))
-                or self.saved.ignore_matcher.rules_match(self.base / path, is_dir=folder)):
+        if self.saved.ignore_matcher.ignores_drive_path(self.base / path, is_dir=folder):
             self.skipped.add(path)
             return None
         if row:
@@ -241,6 +250,12 @@ class Preview:
             else:
                 self.add("conflict", path, "Same name with different content", cl)
             return None
+        if cl.cl_type == CloudItemType.BLOB.value:
+            for candidate in candidates:
+                if candidate.path not in self.claimed and matches_blob(cl, self.digest(candidate)):
+                    self.claimed.add(candidate.path)
+                    self.add("equal", candidate.path, "Matches Drive", cl, size=candidate.size)
+                    return None
         if self.upload_only:
             self.add("blocked", path, "Upload-only folder", cl, "local")
             return None
@@ -351,6 +366,9 @@ class Preview:
             path = paths[cl.node_id]
             if cl.node_id not in protected:
                 self.add("trash", path, "Deleted locally", cl, "drive")
+            elif self.saved.ignore_matcher.ignores_drive_path(self.base / path, is_dir=cl.node_id in children):
+                # An excluded Drive addition protects its parent but is not downloaded.
+                continue
             elif self.upload_only:
                 self.add("blocked", path, "Drive changes in an upload-only folder", cl, "local")
             elif cl.node_id in children:
@@ -401,14 +419,16 @@ class Preview:
                 raise ValueError(f"Drive listing changed for {row.path}. Run the preview again.")
             if not self.current.db.get_node_by_cl_id(old.cl_id):
                 raise ValueError(f"Could not locate the Drive parent of {row.path}. Run the preview again.")
+        actual = self.plan.locations.get(row.node_id, row.path)
         if self.upload_only:
-            self.reupload(row.path)
+            self.reupload(actual)
             return
         # The daemon plans a folder's removal before acting. Use just that
         # decision, including edits that prevent trashing a whole folder.
         plan = {}
-        self.saved._plan_removal(row.node_id, self.base / row.path, plan)
-        self.skipped.add(row.path)
+        self.saved._plan_removal(row.node_id, self.base / actual, plan)
+        self.seen.update(plan)
+        self.skipped.add(actual)
         trashed = set()
         for nid in reversed(plan):
             child = self.rows[nid]
@@ -416,13 +436,15 @@ class Preview:
             if child.parent_id in trashed:
                 trashed.add(nid)
                 continue
+            # The removal planner walks the current folder using saved child names.
+            path = actual + child.path[len(row.path):]
             action = plan[nid]
             if action == "trash":
                 trashed.add(nid)
-                self.add("trash", child.path, "Removed from Drive folder", cl, "local")
+                self.add("trash", path, "Removed from Drive folder", cl, "local")
             elif action == "conflict":
-                self.add("conflict", child.path, "Edited locally and deleted in Drive", cl)
+                self.add("conflict", path, "Edited locally and deleted in Drive", cl)
             elif action == "upload":
-                self.add("upload", child.path, "Keep local edit", cl, "drive", size=self.entries[child.path].size)
+                self.add("upload", path, "Keep local edit", cl, "drive", size=self.entries[path].size)
             elif action == "fail":
-                raise OSError(f"Could not inspect {self.base / child.path}. Run the preview again.")
+                raise OSError(f"Could not inspect {self.base / path}. Run the preview again.")

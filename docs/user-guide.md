@@ -149,7 +149,7 @@ Renaming, moving, or deleting a link file renames, moves, or trashes the matchin
 
 - Add patterns under `ignore` in `config.yaml` using `.gitignore` syntax (for example, `"*.tmp"` or `"build/"`). Quote patterns that start with `*` so YAML reads them as text. Patterns match relative to each synced folder. If a file that already synced later matches a new ignore rule, it stays on both sides and stops syncing.
 - Symbolic links are skipped and never followed. yagds posts an informational alert when it finds one.
-- Common temporary and system metadata files (such as `Thumbs.db`, `.DS_Store`, `desktop.ini`, `*.tmp`, and `*.swp`) are skipped automatically.
+- yagds skips system and temporary names such as `Thumbs.db`, `.DS_Store`, `desktop.ini`, `*.tmp`, `*.swp` and `*~` on both sides. If a folder matches, yagds also skips its contents.
 - Characters that are not allowed in filenames on your computer are replaced with `_` locally while keeping the original name in Google Drive. If two items in the same Google Drive folder share the exact same name, the second one appears locally with `(2)` added.
 
 ## How your files stay safe

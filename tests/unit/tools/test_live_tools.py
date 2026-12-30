@@ -481,7 +481,7 @@ def test_compare_equal_then_unequal_after_a_daemon_sync(live, fake_drive_e2e, da
     d1, d2 = a.create_folder("D", parent=t), a.create_folder("D", parent=t)
     a.create_file("in1.txt", b"1", parent=d1)
     a.create_file("in2.txt", b"2", parent=d2)
-    a.create_file("skip.tmp", b"excluded by yagds", parent=t)
+    excluded = a.create_file("skip.tmp", b"excluded by yagds", parent=t)
     from tests.e2e.helpers import write_config
     write_config(live.yagds_config_dir, folders={"T": root / "T", "E": root / "E"})
     (root / "T").mkdir(parents=True, exist_ok=True)
@@ -492,6 +492,7 @@ def test_compare_equal_then_unequal_after_a_daemon_sync(live, fake_drive_e2e, da
     def synced():  # the e2e helper's view: blobs and folders, duplicates as multisets
         local = snapshot_local(root, ignore=("T/Doc one.gddoc",))
         remote = snapshot_remote(fake, ALICE)
+        remote.pop("T/skip.tmp")
         holder["diff"] = compare_trees_dup(local, remote)
         return holder["diff"].empty
 
@@ -512,11 +513,13 @@ def test_compare_equal_then_unequal_after_a_daemon_sync(live, fake_drive_e2e, da
     for item in groups["T/dup.txt"]["items"]:  # each id mapped to the local copy holding its content
         assert (root / item["local"]).read_bytes() == dups[item["id"]]
     assert sorted(i["local"] for i in groups["T/D"]["items"]) == ["T/D", "T/D (2)"]
-    assert rep["remote_excluded"] == []  # yagds downloads a cloud "skip.tmp"; it is compared like any file
+    assert not (root / "T" / "skip.tmp").exists()
+    assert rep["remote_excluded"] == [{"path": "T/skip.tmp", "id": excluded}]
     c = rep["counts"]
     link_size = (root / "T" / "Doc one.gddoc").stat().st_size
-    assert c["remote_google"] == 1 and c["local_files"] == c["remote_files"] + 1  # + the link file
-    assert c["local_bytes"] - link_size == c["remote_bytes"]
+    assert c["remote_google"] == 1 and c["remote_excluded"] == 1
+    assert c["local_files"] - c["remote_google"] == c["remote_files"] - c["remote_excluded"]
+    assert c["local_bytes"] - link_size == c["remote_bytes"] - len(b"excluded by yagds")
     text = _compare(live)
     assert text.returncode == 0 and "EQUAL" in text.stdout and "same-named siblings (2)" in text.stdout
 
@@ -526,8 +529,7 @@ def test_compare_equal_then_unequal_after_a_daemon_sync(live, fake_drive_e2e, da
     (root / "T" / "sub" / "b.bin").unlink()                           # only remote
     (root / "T" / "local-only.txt").write_bytes(b"new")               # only local
     (root / "T" / ".~x-abcdef.yagdsdl").write_bytes(b"partial")      # yagds temp: skipped
-    (root / "T" / "editor.swp").write_bytes(b"swap")                  # yagds-excluded: not "only local"
-    (root / "T" / "skip.tmp").unlink()                                # excluded name: listed apart
+    (root / "T" / "skip.tmp").write_bytes(b"unrelated local temp file")
     link = root / "T" / "Doc one.gddoc"
     link.write_text(link.read_text().replace(doc, "someOtherId"))
     p = _compare(live, "--json")

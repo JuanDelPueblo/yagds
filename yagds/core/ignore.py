@@ -457,6 +457,11 @@ class IgnoreMatcher:
             return p_obj.name
         return p_obj.as_posix()
 
+    def ignores_drive_path(self, path: Path, is_dir: bool = False) -> bool:
+        """Check a proposed local name without inspecting an existing entry at that path."""
+        return (is_temp_download_file(path.name) or is_excluded_file(path.name)
+                or self.rules_match(path, is_dir=is_dir))
+
     def rules_match(self, path: Union[str, Path], is_dir: bool = False) -> bool:
         """The user rules alone (no built-in exclusions, no lstat): used for
         a cloud item's would-be local path."""
