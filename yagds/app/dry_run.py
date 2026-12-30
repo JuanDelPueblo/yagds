@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import fcntl
 import json
+import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from ..drive.auth import AuthManager
 from ..drive.client import FILE_FIELDS, GDClient, NotFoundError
 from ..drive.poller import process_resources
 from ..sync.context import AccountSyncContext
+from ..sync.mapped_listing import MappedListing
 from ..sync.preview import Preview, mapped_moves
 from .daemon import LOCK_FILE_NAME
 from .headless import resolve_account
@@ -60,28 +63,66 @@ class MetadataClient(GDClient):
         return page
 
 
-async def _list_drive(current, saved):
+class Progress:
+    """Limit terminal updates and emit one summary per phase in logs."""
+
+    def __init__(self):
+        self.terminal = sys.stderr.isatty()
+        self.last = 0
+        self.count = 0
+
+    def show(self, message, *, finish=False):
+        now = time.monotonic()
+        if not finish and (not self.terminal or now - self.last < 0.2):
+            return
+        self.last = 0 if finish else now
+        prefix = "\r\033[K" if self.terminal else ""
+        print(prefix + message, file=sys.stderr, end="\n" if finish else "", flush=True)
+
+    def listed(self, count):
+        self.count += count
+        self.show(f"Listing Drive ({self.count} items)")
+
+    def comparing(self, folder, count, *, finish=False):
+        self.show(f"Comparing {_display(folder)} ({count} files checked)", finish=finish)
+
+
+async def _list_drive(current, saved, cfg, paths, progress):
+    progress.listed(0)
     await current.setup_bases()
-    listing, trusted = await current.list_checked("trashed = false")
-    if not trusted:
+    listing = MappedListing(current, progress.listed)
+    files = await listing.list(cfg.folders, paths)
+    if not listing.trusted:
         raise ValueError("Drive changed during the listing. Run the preview again.")
-    files = {f["id"]: f for f in listing}
+    selected = {fid for name, fid in listing.roots.items() if not paths or name in paths}
+    tracked = set()
+    for top in saved.ext_tops():
+        if saved.cloud_id_of(top) in selected:
+            tracked.update(saved.db.get_subtree_cl_ids(top))
     moved = []
+    missing = {}
     # An omission from a listing cannot establish a deletion.
     for nid, parent in saved.db.list_synced_nodes():
         fid = saved.cloud_id_of(nid)
         if fid not in files:
+            if fid not in tracked:
+                continue
             try:
                 f = await current.client.get_file(fid)
             except NotFoundError:
+                missing[fid] = None
                 continue
             if f.get("trashed"):
+                missing[fid] = f
                 continue
+            for parent_id in f.get("parents", []):
+                await listing.ancestry(parent_id, files)
             files[fid] = f
         if saved.cloud_id_of(parent) not in files[fid].get("parents", []):
             moved.append(nid)
     process_resources(current.db, files.values())
-    return moved
+    progress.show(f"Listed Drive ({sum(map(len, listing.folders.values()))} items)", finish=True)
+    return moved, missing
 
 
 def totals(items):
@@ -122,7 +163,8 @@ async def dry_run(config: Path, account: str | None, paths: tuple[str, ...], to:
                 client.on_auth_failure = None
                 saved.ignore_matcher.update_rules("\n".join(cfg.ignore))
                 saved.ignore_matcher.bases = lambda: list(cfg.folders.values())
-                moved = await _list_drive(current, saved)
+                progress = Progress()
+                moved, missing = await _list_drive(current, saved, cfg, paths, progress)
                 tops = {name: current.resolve_drive_folder(name) for name in cfg.folders}
                 # The daemon keys mappings by node. A path and an id can
                 # refer to the same folder, in which case the last entry wins.
@@ -133,13 +175,15 @@ async def dry_run(config: Path, account: str | None, paths: tuple[str, ...], to:
                     if paths and remote not in paths:
                         continue
                     mode = cfg.folder_mode(remote)
-                    preview = Preview(saved, current, remote, local, mode, moves)
+                    preview = Preview(saved, current, remote, local, mode, moves, missing, progress)
                     top = tops[remote]
                     if top is not None and selected[top] != remote:
                         preview.add("blocked", ".", f"Drive folder also mapped as {selected[top]}", folder=True)
                         items = preview.items
                     else:
+                        progress.comparing(remote, 0)
                         items = await preview.compare(top)
+                        progress.comparing(remote, len(preview.hashes), finish=True)
                     folders.append(dict(remote=remote, local=str(local), mode=mode, items=items, totals=totals(items)))
                 return {"account": acc.email, "folders": folders,
                         "totals": totals(i for f in folders for i in f["items"])}

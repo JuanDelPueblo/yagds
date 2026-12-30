@@ -17,6 +17,14 @@ During `yagds account add --browser`, the CLI starts a short-lived loopback HTTP
 
 The optional `yagds dry-run` command runs with the daemon stopped. The command in `yagds/app/dry_run.py` takes a shared lock if the daemon lock file exists. It copies the idle SQLite databases into memory and refuses pending journals, since an immutable SQLite reader cannot see changes in a write-ahead log. Before the first sync it builds an empty account database in memory. Token refreshes update only the settings copy.
 
+The preview, first sync and recovery after an expired change token use `yagds/sync/mapped_listing.py`. Path lookups match folder names under each parent. ID lookups follow the parent chain to My Drive. Only the selected subtrees get full child listings, regardless of file ownership. On restart, yagds resolves the configured paths again so a new mapping can reach folders that have never appeared in the change feed.
+
+If Drive returns an error during a path lookup on restart, the daemon uses cached mappings and retries at the next periodic check or when you run `yagds sync-now`. A failed lookup does not establish that a folder is missing.
+
+A change token taken before path resolution covers the whole walk. A change to a mapped folder or its ancestors triggers a fresh lookup. The listing incorporates content edits and new children directly from the feed. This also catches a move from an unread folder into one already listed. A new folder needs a listing of its children.
+
+A query can cover up to 16 parents. If the result spans multiple pages, yagds discards the partial group and lists each parent separately. With offset paging, a removal can skip an unseen item only if it shrinks the prefix already returned. The removed ID then identifies which folder to read again even when the feed omits its former parent. An omitted synced item still requires an individual metadata check before removal.
+
 The comparison in `yagds/sync/preview.py` joins the saved tree to a fresh Drive listing by Drive ID. The trees have independent node numbers. The preview uses the regular scan planner to identify local moves and the removal planner to check local edits before predicting a trash operation. The scanner skips fragment cleanup and the trash check skips creation and write probes. Neither context starts watchers or dispatches sync work.
 
 ### Startup sequence

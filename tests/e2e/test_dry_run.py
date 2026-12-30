@@ -521,3 +521,116 @@ def test_offline_rename_with_edited_child(isolated_env, fake_drive_e2e, daemon):
     assert (root / "new/edit").read_bytes() == b"local edits"
     assert (env.data_home / "Trash/files/clean").read_bytes() == b"clean"
     assert [c["path"] for c in daemon.ipc("get_conflicts")] == [str(root / "new/edit")]
+
+
+def _synced_tree(env, fake, daemon, files):
+    top = fake.actor(ALICE).mkdirs("Sync")
+    ids = seed_remote(fake, ALICE, files, top=top)
+    write_config(env.yagds_config_dir, {"Sync": env.sync_root})
+    _add(env, fake)
+    daemon.start()
+    wait_for_convergence(env.sync_root, fake, ALICE, top=top)
+    daemon.wait_idle(ALICE)
+    daemon.stop()
+    return ids
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_move_into_descendant_of_trashed_folder(isolated_env, fake_drive_e2e, daemon, folder):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    files = {"old/": None, "old/sub/clean": b"clean", "note": b"keep"}
+    if folder:
+        files.update({"box/": None, "box/note": files.pop("note")})
+    ids = _synced_tree(env, fake, daemon, files)
+    source = "box" if folder else "note"
+    (root / source).rename(root / "old/sub/moved")
+    fake.actor(ALICE).trash(ids["old"])
+    report = _preview(env, fake)
+    assert _actions(report) == [
+        ("blocked", None, "old/sub/moved", None), ("trash", "local", "old/sub/clean", None)]
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=6)
+    assert (root / ("old/sub/moved/note" if folder else "old/sub/moved")).read_bytes() == b"keep"
+    assert (env.data_home / "Trash/files/clean").read_bytes() == b"clean"
+    assert not fake.store.is_trashed(fake.store.files[ids[source]])
+
+
+def test_move_out_of_trashed_parent_restores_only_live_children(isolated_env, fake_drive_e2e, daemon):
+    env, fake = isolated_env, fake_drive_e2e
+    root, actor = env.sync_root, fake.actor(ALICE)
+    ids = _synced_tree(env, fake, daemon, {
+        "old/": None, "old/sub/": None, "old/sub/edit": b"before", "old/sub/gone": b"gone"})
+    (root / "old/sub").rename(root / "saved")
+    actor.trash(ids["old"])
+    actor.trash(ids["old/sub/gone"])
+    actor.modify(ids["old/sub/edit"], b"after")
+    report = _preview(env, fake)
+    assert _actions(report) == [
+        ("download", "local", "saved/edit", None), ("move", "drive", "old/sub", "saved"),
+        ("trash", "local", "old", None), ("trash", "local", "saved/gone", None)]
+    fake.clear_log()
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=6)
+    assert (root / "saved/edit").read_bytes() == b"after"
+    assert _downloads(fake) == [ids["old/sub/edit"]]
+    assert {p.name for p in (env.data_home / "Trash/files").iterdir()} == {"old", "gone"}
+    assert not fake.store.is_trashed(fake.store.files[ids["old/sub"]])
+
+
+def test_rename_within_deleted_subfolder_counts_one_trash(isolated_env, fake_drive_e2e, daemon):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = _synced_tree(env, fake, daemon, {"old/": None, "old/sub/note": b"same", "old/edit": b"before"})
+    (root / "old/sub/note").rename(root / "old/sub/renamed")
+    (root / "old/edit").write_bytes(b"after")
+    fake.actor(ALICE).trash(ids["old"])
+    report = _preview(env, fake)
+    assert _actions(report) == [("conflict", None, "old/edit", None), ("trash", "local", "old/sub", None)]
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=5)
+    assert (env.data_home / "Trash/files/sub/renamed").read_bytes() == b"same"
+    assert (root / "old/edit").read_bytes() == b"after"
+
+
+@pytest.mark.parametrize("dest", ["old", "old/other"])
+def test_move_within_deleted_tree_counts_one_trash(isolated_env, fake_drive_e2e, daemon, dest):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = _synced_tree(env, fake, daemon, {"old/": None, "old/sub/note": b"same", "old/other/": None})
+    (root / "old/sub/note").rename(root / dest / "moved")
+    fake.actor(ALICE).trash(ids["old"])
+    assert _actions(_preview(env, fake)) == [("trash", "local", "old", None)]
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=5)
+    trash = env.data_home / "Trash/files"
+    assert list(trash.iterdir()) == [trash / "old"]
+    assert (trash / dest / "moved").read_bytes() == b"same"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_later_preview_of_kept_files(isolated_env, fake_drive_e2e, daemon, edited):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = _synced_tree(env, fake, daemon, {"old/": None, "source/note": b"same", "source/stay": b"same"})
+    (root / "source/note").rename(root / "old/moved")
+    (root / "old/extra").write_bytes(b"extra")
+    actor = fake.actor(ALICE)
+    actor.trash(ids["old"])
+    if edited:
+        actor.modify(ids["source/note"], b"after")
+    report = _preview(env, fake)
+    assert report["totals"]["conflict" if edited else "blocked"] == 1
+    fake.clear_log()
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=6)
+    assert not _downloads(fake)
+    assert (root / "old/moved").read_bytes() == b"same"
+    conflicts = daemon.ipc("get_conflicts")
+    assert [c["cl_id"] for c in conflicts] == ([ids["source/note"]] if edited else [])
+    daemon.stop()
+    later = _preview(env, fake)
+    assert later["totals"]["move"] == later["totals"]["upload"] == 0
+    blocked = {i["path"] for i in later["folders"][0]["items"] if i["action"] == "blocked"}
+    assert blocked == ({"old/extra"} if edited else {"old/moved", "old/extra"})
+    assert later["totals"]["conflict"] == int(edited)

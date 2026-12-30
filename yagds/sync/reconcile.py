@@ -7,12 +7,13 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..core.models import ChildrenRefresh, CloudAdd, CloudItemType, CloudRefresh, SpecialRootID
 from ..drive.poller import YIELD_EVERY, attach_held_children, is_stale, process_resources, process_resources_async, resource_from_file
 
-from .base import LIST_RETRIES, Work, escape_q, logger
+from .base import LIST_RETRIES, Work, logger
+from .mapped_listing import MappedListing, children_query
 
 
 class ReconcileDir(Work):
@@ -28,7 +29,7 @@ class ReconcileDir(Work):
         if not path or not Path(path).is_dir() or cl is None or cl.cl_type != CloudItemType.FOLDER.value:
             return
         if ctx.db.get_cl_refresh_time(cl.cl_id) is None:
-            q = f"trashed = false and '{escape_q(cl.cl_id)}' in parents"
+            q = children_query(cl.cl_id)
             async with ctx.refresh_semaphore:
                 started = time.time()
                 files, trusted = await ctx.list_checked(q)
@@ -124,23 +125,21 @@ class ListingMixin:
                 if ch.get("changeType", "file") != "file":
                     continue
                 f = ch.get("file") or {}
-                if ch.get("removed") or f.get("trashed"):
-                    return True
                 fid = ch.get("fileId") or f.get("id")
+                # With offset paging only a removal from a returned
+                # prefix can shift an unseen item past the next offset.
+                if not fid or (fid in known and (ch.get("removed") or f.get("trashed"))):
+                    return True
                 if fid in known and (f.get("name"), sorted(f.get("parents") or [])) != known[fid]:
                     return True
             token = resp.get("nextPageToken")
         return False
 
     async def initial_listing(self) -> None:
-        """List the whole My Drive with files.list (every page), cache every
-        resource, then create nodes for everything whose ancestry reaches the
-        root. Unresolvable items stay held in the cache. No deletes."""
+        """Cache the configured trees, then place their nodes from the root."""
         root_id = self.cloud_id_of(SpecialRootID.MAIN.value)
         assert root_id
         self.state = "listing"
-        seen: Set[str] = set()
-        saved: Set[str] = set()
         # Rows a previous, unfinished listing left behind (taken before the
         # first page, so rows saved concurrently by this run are never purged).
         pre_existing = set(self.db.list_cl_resource_ids())
@@ -148,17 +147,19 @@ class ListingMixin:
         def save_page(page: List[Dict[str, Any]]) -> None:
             fresh = [f for f in page if not is_stale(self.db, f)]
             self.db.save_cl_resources_bulk([(resource_from_file(f), list(f.get("parents") or [])) for f in fresh])
-            saved.update(f["id"] for f in fresh)
 
-        files, trusted = await self.list_checked("trashed = false", on_page=save_page)
-        if not trusted:
+        started = time.time()
+        listing = MappedListing(self)
+        resources = await listing.list(self.yaml_config.folders if self.yaml_config else ())
+        files = list(resources.values())
+        for i in range(0, len(files), YIELD_EVERY):
+            save_page(files[i:i + YIELD_EVERY])
+            await asyncio.sleep(0)
+        if not listing.trusted:
             logger.warning("The first listing of %s kept racing with changes in the cloud; every folder "
                            "is listed on its own before it is treated as known", self.account.email)
-        seen.update(f["id"] for f in files)
+        seen = set(resources)
         total = len(files)
-        # Rows an earlier attempt of this listing saved but the final attempt
-        # did not return (removed meanwhile) must not be attached later.
-        pre_existing |= saved - seen
         # A listing killed part-way may have left rows in the cache for items
         # that were trashed or deleted before this listing ran. Only what this
         # completed listing returned may become a node; anything that changed
@@ -182,8 +183,6 @@ class ListingMixin:
         if stale:
             logger.info("Dropped %d cached item(s) a previous, unfinished listing saw but this one did not", stale)
         # Breadth-first from the root so every parent node exists before its children.
-        # No folder is marked as listed here: each is listed on its own
-        # (ReconcileDir) before it is treated as fully known.
         # Items of one level are placed YIELD_EVERY at a time, each lot in
         # one transaction (one commit, not three per item), then a yield.
         frontier = [root_id]
@@ -208,6 +207,12 @@ class ListingMixin:
                 placed += len(lot)
             frontier = nxt
             await asyncio.sleep(0)
+        # Each subtree query covered exactly one parent. Name lookups
+        # along the path to a mapping never count as a complete listing.
+        if listing.trusted:
+            with self.db.batch():
+                for parent in listing.folders:
+                    self.mark_listed(parent, started)
         logger.info("Initial listing of %s: %d items listed, %d in My Drive, %d held (parent unknown)",
                     self.account.email, total, placed, total - placed)
 

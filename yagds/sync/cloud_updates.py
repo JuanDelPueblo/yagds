@@ -25,6 +25,7 @@ from ..drive.poller import process_resources, process_resources_async
 
 from .base import LMOVE_PREFIX, _cl_row, _is_dir_node, logger
 from .cloud_to_local import cloud_content_differs
+from .mapped_listing import MappedListing
 
 if TYPE_CHECKING:
     from .context import AccountSyncContext
@@ -251,10 +252,12 @@ class CloudUpdatesMixin:
             logger.warning("Not re-listing %s while guarded", self.account.email)
             return
         fresh = await self.client.get_start_page_token()
-        files, trusted = await self.list_checked("trashed = false")
+        listing = MappedListing(self)
+        files = await listing.list(self.yaml_config.folders if self.yaml_config else ())
+        trusted = listing.trusted
         deferred: List[int] = []
-        updates = await process_resources_async(self.db, files, deferred=deferred)
-        listed = {f["id"] for f in files}
+        updates = await process_resources_async(self.db, files.values(), deferred=deferred)
+        listed = files.keys()
         gone = 0
         for node_id, _parent in self.db.list_synced_nodes():
             if node_id <= 0:
@@ -271,16 +274,13 @@ class CloudUpdatesMixin:
             updates.extend(process_resources(self.db, [f], deferred=deferred))
             gone += int(bool(f.get("trashed")))
         if trusted:
-            # Cached resources with no node that a complete listing no longer
-            # returns (trashed or removed before the fresh token, so the feed
-            # will never say so): drop them, or a folder refresh would attach
-            # and download them. Nothing local is touched. Only resources this
-            # listing covers: a shared drive's items are never in it (each
-            # drive has its own feed), and a drive folder's listing may be
-            # applying them right now, cached but with no node yet.
+            # Prune held resources only under parents actually enumerated.
+            # Other parents may become reachable through a later mapping.
             root_cl = self.cloud_id_of(SpecialRootID.MAIN.value)
             for cl_id in self.db.list_cl_resource_ids():
                 if cl_id in listed or cl_id == root_cl or self.db.get_node_by_cl_id(cl_id) is not None:
+                    continue
+                if not listing.folders.keys() & set(self.db.get_cl_parents(cl_id)):
                     continue
                 res = self.db.get_cl_resource(cl_id)
                 if res is not None and res.props.get("driveId"):

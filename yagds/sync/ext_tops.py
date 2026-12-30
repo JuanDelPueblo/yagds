@@ -474,6 +474,8 @@ class ExtTopsMixin:
             node = db.get_node_by_cl_id(cl_id)
             cl = db.get_cl_item(node.node_id) if node is not None else None
             if cl is None:
+                if self._retry_mapping_lookup:
+                    return None
                 logger.warning("config.yaml folder %r was not found in My Drive; skipping", drive_path)
                 self.add_notice_once(
                     "MISSING_ORIGIN",
@@ -508,6 +510,8 @@ class ExtTopsMixin:
                 if cl.cl_name == part and cl.cl_type == CloudItemType.FOLDER.value
             ]
             if not matches:
+                if self._retry_mapping_lookup:
+                    return None
                 logger.warning("config.yaml folder %r was not found in My Drive; skipping", drive_path)
                 self.add_notice_once(
                     "MISSING_ORIGIN",

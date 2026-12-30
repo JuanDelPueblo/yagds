@@ -9,7 +9,7 @@ import os
 from typing import Any, List, Optional, Union
 
 from ..core.config import get_timings, is_excluded_file, is_temp_download_file
-from ..drive.client import NotFoundError, ReauthRequiredError
+from ..drive.client import GDClientError, NotFoundError, ReauthRequiredError
 from ..core.models import (
     Account,
     CloudItemType,
@@ -22,6 +22,7 @@ from ..core.models import (
 from ..drive.poller import is_stale, parent_ids, process_resources, resolve_deferred, resolve_parent_node, resource_from_file
 
 from .base import STATE_PREF_LISTED, logger
+from .mapped_listing import MappedListing
 
 
 class BootMixin:
@@ -121,6 +122,7 @@ class BootMixin:
                 except Exception:
                     logger.warning("Catch-up poll failed for %s", self.account.email, exc_info=True)
                 await self.replay_cache()
+                await self._refresh_mapping_paths()
             await self.reconcile_config_folders(self.yaml_config)
             self.ready = True
             self.state = "syncing"
@@ -145,6 +147,24 @@ class BootMixin:
             return
         finally:
             self._busy -= 1
+
+    async def _refresh_mapping_paths(self) -> None:
+        """New mappings may have no cached ancestors or recent changes."""
+        if not self.yaml_config:
+            return
+        listing = MappedListing(self)
+        try:
+            await listing.resolve(self.yaml_config.folders)
+        except ReauthRequiredError:
+            raise
+        except (GDClientError, OSError):
+            self._retry_mapping_lookup = True
+            logger.warning("Could not look up Drive folders. Using cached mappings until the next retry.",
+                           exc_info=True)
+            return
+        updates = process_resources(self.db, listing.routes.values())
+        await self.handle_cloud_updates.handle_batch(updates)
+        self._retry_mapping_lookup = False
 
     def base_folder_ok(self) -> bool:
         """My Drive's root is virtual and DB-only; individual mapped folders
@@ -242,6 +262,13 @@ class BootMixin:
         Called by sync_now, resume and every reapply_interval seconds."""
         if not self.started or self.suspended or self.is_paused or self.guarded:
             return
+        if self._retry_mapping_lookup:
+            try:
+                await self._refresh_mapping_paths()
+                if not self._retry_mapping_lookup:
+                    await self.reconcile_config_folders(self.yaml_config)
+            except ReauthRequiredError:
+                return
         # Cache replay dispatches across the account. Check every mapping
         # first so ext_cloud_hook defers updates for each halted folder.
         tops = [top for top in self.ext_tops()

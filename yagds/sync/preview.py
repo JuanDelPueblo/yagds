@@ -13,6 +13,7 @@ from ..core.ignore import index_rule_ignored_trees, resolve_collision_name
 from ..core.models import CloudItem, CloudItemType
 from ..core.yaml_config import MODE_DOWNLOAD_ONLY, MODE_UPLOAD_ONLY
 from ..drive.client import NotFoundError
+from ..drive.poller import process_resources
 from .adoption import matches_blob, unsuffixed_name
 from .cloud_to_local import cloud_content_differs
 from .context import AccountSyncContext
@@ -69,11 +70,14 @@ def mapped_moves(saved, current, moved, names, cfg, paths):
 
 class Preview:
     def __init__(self, saved: AccountSyncContext, current: AccountSyncContext,
-                 remote: str, local: Path, mode: str, moves: dict):
+                 remote: str, local: Path, mode: str, moves: dict, missing: dict, progress):
         self.saved = saved
         self.current = current
         self.remote = remote
         self.moves = moves
+        self.missing = missing
+        self.progress = progress
+        self.held_moves = set()
         self.base = local
         self.upload_only = mode == MODE_UPLOAD_ONLY
         self.download_only = mode == MODE_DOWNLOAD_ONLY
@@ -96,6 +100,7 @@ class Preview:
     def digest(self, entry: Entry) -> str:
         if entry.path not in self.hashes:
             self.hashes.update(_hash_entries(self.base, [entry]))
+            self.progress.comparing(self.remote, len(self.hashes))
         if entry.path not in self.hashes:
             raise OSError(f"Could not read a stable copy of {self.base / entry.path}. Run the preview again.")
         return self.hashes[entry.path]
@@ -134,6 +139,8 @@ class Preview:
         self.plan = decide("", old.node_id if existing else top, rows, entries, unknown,
                            proof=lambda r, e: bool(r.md5 and self.digest(e) == r.md5))
         self.claimed = set(self.plan.locations.values())
+        self.kept_dirs = {r.path for r in rows if r.is_dir and self.saved.is_cloud_delete_kept(r.node_id)
+                          and self.plan.locations.get(r.node_id) == r.path}
         self.ignored = {}
         if self.plan.of("gone") and self.saved.ignore_matcher.rules:
             # A move into an ignored subtree must never appear as a Drive trash.
@@ -151,17 +158,66 @@ class Preview:
                 original = unsuffixed_name(name_of(e.path))
                 if original:
                     self.numbered[join(parent_of(e.path), original)].append(e)
+        if existing and not (self.download_only or self.upload_only):
+            self.project_moves()
         self.folders = {top: ""}
         self.seen = set()
         self.walk(top)
         for row in sorted(rows, key=lambda r: r.path.count("/")):
-            if row.node_id not in self.seen and not self.skip(row.path):
+            if row.node_id not in self.seen and not self.skip(self.plan.locations.get(row.node_id, row.path)):
                 await self.removed(row)
         for e in sorted(entries, key=lambda e: e.path):
             if e.ignored or e.path in self.claimed or e.kind not in (REG, DIR) or self.skip(e.path):
                 continue
             self.local_add(e)
         return sorted(self.items, key=lambda a: (a["path"], a["action"], a["drive_id"] or ""))
+
+    def project_moves(self):
+        """Model the scan before the daemon applies pending Drive deletes.
+
+        Both databases are private snapshots. Only the local snapshot needs
+        new names for the removal planner. An incoming move into a deleted
+        folder is given back to its original Drive parent instead.
+        """
+        # RemoveLocalItem gives back only moves that came from outside
+        # the tree being removed. A move between two of its descendants
+        # is still part of that same trash operation.
+        deleted_dirs = {self.plan.locations[r.node_id] for fid, r in self.tracked.items()
+                        if r.is_dir and fid in self.missing and r.node_id in self.plan.locations}
+        restored = []
+        for op in self.plan.of("move"):
+            fid = self.saved.cloud_id_of(op.node_id)
+            dest = self.saved.cloud_id_of(op.parent_id)
+            if dest in self.missing:
+                root = parent_of(op.path)
+                while parent_of(root) in deleted_dirs:
+                    root = parent_of(root)
+                source = self.plan.locations.get(self.rows[op.node_id].parent_id, "")
+                if source != root and not source.startswith(root + "/"):
+                    self.held_moves.add(op.node_id)
+                    continue
+            if fid not in self.missing:
+                continue
+            self.saved.db.update_synced_item(node_id=op.node_id, node={"parent_id": op.parent_id},
+                                             fs={"fs_name": name_of(op.path)})
+            info = self.missing[fid]
+            if info and not info.get("explicitlyTrashed", True) and dest not in self.missing:
+                # A move out of an indirectly trashed tree restores its
+                # children, except those explicitly trashed in Drive.
+                restored.append(dict(info, parents=[dest], trashed=False))
+        if restored:
+            children = defaultdict(list)
+            for info in self.missing.values():
+                if info and not info.get("explicitlyTrashed", True):
+                    for parent in info.get("parents", []):
+                        children[parent].append(info)
+            visited = {f["id"] for f in restored}
+            for f in restored:
+                for child in children[f["id"]]:
+                    if child["id"] not in visited:
+                        visited.add(child["id"])
+                        restored.append(dict(child, trashed=False))
+            process_resources(self.current.db, restored)
 
     def skip(self, path: str) -> bool:
         while path:
@@ -297,6 +353,13 @@ class Preview:
         if remote_move and self.upload_only:
             self.reupload(actual)
             return None
+        if row.node_id in self.held_moves or self.in_kept_folder(actual):
+            if changed:
+                self.add("conflict", actual, "Edited in Drive and moved into a deleted folder locally", cl)
+            else:
+                self.add("blocked", actual, "Kept locally because the destination was deleted in Drive", cl)
+            self.skipped.add(actual)
+            return None
         if moved:
             if self.download_only:
                 self.add("blocked", actual, "Download-only folder", cl, "drive")
@@ -383,8 +446,18 @@ class Preview:
         self.claimed.difference_update([p for p in self.claimed if p == path or p.startswith(path + "/")])
         self.seen.update(r.node_id for r in self.rows.values() if r.path.startswith(path + "/"))
 
+    def in_kept_folder(self, path: str) -> bool:
+        parent = parent_of(path)
+        while parent:
+            if parent in self.kept_dirs:
+                return True
+            parent = parent_of(parent)
+        return False
+
     def local_add(self, e: Entry) -> None:
-        if self.download_only:
+        if self.in_kept_folder(e.path):
+            self.add("blocked", e.path, "Kept locally because the folder was deleted in Drive", folder=e.kind == DIR)
+        elif self.download_only:
             self.add("blocked", e.path, "Download-only folder", side="drive", folder=e.kind == DIR)
         elif e.kind == DIR:
             self.add("create", e.path, "Only on disk", side="drive", folder=True)
@@ -409,10 +482,13 @@ class Preview:
             self.skipped.add(row.path)
             self.add("blocked", row.path, "Storage is not mounted", old)
             return
-        try:
-            info = await self.current.client.get_file(old.cl_id)
-        except NotFoundError:
-            info = None
+        if old.cl_id in self.missing:
+            info = self.missing[old.cl_id]
+        else:
+            try:
+                info = await self.current.client.get_file(old.cl_id)
+            except NotFoundError:
+                info = None
         if info and not info.get("trashed"):
             # Only a confirmed move outside the mapping counts as a removal.
             if self.saved.cloud_id_of(row.parent_id) in info.get("parents", []):
@@ -433,11 +509,10 @@ class Preview:
         for nid in reversed(plan):
             child = self.rows[nid]
             cl = self.saved.db.get_cl_item(nid)
-            if child.parent_id in trashed:
+            if self.saved.db.get_node(nid).parent_id in trashed:
                 trashed.add(nid)
                 continue
-            # The removal planner walks the current folder using saved child names.
-            path = actual + child.path[len(row.path):]
+            path = self.plan.locations.get(nid, actual + child.path[len(row.path):])
             action = plan[nid]
             if action == "trash":
                 trashed.add(nid)

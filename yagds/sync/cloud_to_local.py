@@ -336,6 +336,13 @@ class ModifyLocalReg(Work):
             return
         if ctx.db.get_conflict(node_id) and not overwrite_local:
             return
+        # Wait for a move into a potentially deleted folder. A cancelled
+        # PATCH may already have succeeded, so accept a confirmed move
+        # even if the pending marker has not been cleared yet.
+        move = ctx.db.get_sync_pref(f"{LMOVE_PREFIX}{node_id}")
+        if (not overwrite_local and isinstance(move, dict) and node.parent_id != move.get("parent")
+                and ctx.cloud_id_of(node.parent_id) not in ctx.db.get_cl_parents(cl_item.cl_id)):
+            return
         local_path = ctx.get_fs_path(node_id)
         if not local_path:
             return
@@ -805,6 +812,18 @@ class RemoveLocalItem(Work):
                         "its move reached the cloud", nid)
             ctx.db.update_synced_item(node_id=nid, node={"parent_id": old_parent}, fs={"fs_name": old_name})
             ctx.db.delete_sync_pref(key)
+            # At the original location this is now a local deletion.
+            # Surface a concurrent Drive edit without waiting for a scan
+            # at the next startup. Never send a delete from this path.
+            cl = ctx.db.get_cl_item(nid)
+            latest = ctx.latest_cloud_item(nid)
+            if (cl and latest and cl.cl_type != CloudItemType.FOLDER.value
+                    and cloud_content_differs(latest, cl)
+                    and ctx.conflict_resolver.get_policy(ConflictCase.LOCAL_DELETE_CLOUD_EDIT)
+                    == ConflictResolution.ALWAYS_ASK):
+                resource = ctx.db.get_cl_resource(cl.cl_id)
+                if resource is not None:
+                    ctx.decide_local_delete_cloud_edit(nid, resource.props, ctx.get_fs_path(nid))
 
     def _children_moving_out(self, node_id: int) -> bool:
         ctx = self.context
