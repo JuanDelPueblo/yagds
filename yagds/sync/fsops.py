@@ -170,10 +170,19 @@ def _mount_top(p: Path, dev: int) -> Path:
     return cur
 
 
-def _ensure_trash_dirs(trash: Path, dev: int, *, private: bool = False) -> bool:
+def _ensure_trash_dirs(trash: Path, dev: int, *, private: bool = False, preview: bool = False) -> bool:
     try:
         for d in (trash, trash / "files", trash / "info"):
             if not d.is_dir():
+                if preview:
+                    if os.path.lexists(d):
+                        return False
+                    parent = d.parent
+                    while not os.path.lexists(parent):
+                        parent = parent.parent
+                    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+                        return False
+                    continue
                 os.makedirs(d, mode=0o700, exist_ok=True)
             st = os.lstat(d)
             if not statmod.S_ISDIR(st.st_mode) or st.st_dev != dev or st.st_uid != os.getuid():
@@ -186,13 +195,13 @@ def _ensure_trash_dirs(trash: Path, dev: int, *, private: bool = False) -> bool:
         return False
 
 
-def _trash_dir_for(item: Path, item_dev: int) -> Optional[Tuple[Path, Optional[Path]]]:
+def _trash_dir_for(item: Path, item_dev: int, *, preview: bool = False) -> Optional[Tuple[Path, Optional[Path]]]:
     """Where `item` can be trashed by a rename: (trash dir, top dir) where
     top dir is set for a per-volume trash (the info Path is then relative to
     it). None when no trash on the item's own filesystem can be used."""
     home = _home_trash()
     if _existing_dev(home) == item_dev:
-        return (home, None) if _ensure_trash_dirs(home, item_dev) else None
+        return (home, None) if _ensure_trash_dirs(home, item_dev, preview=preview) else None
     if is_test_mode():
         return None  # tests never write a trash outside their own XDG_DATA_HOME
     top = _mount_top(item, item_dev)
@@ -202,12 +211,12 @@ def _trash_dir_for(item: Path, item_dev: int) -> Optional[Tuple[Path, Optional[P
         st = os.lstat(admin)
         if statmod.S_ISDIR(st.st_mode) and not statmod.S_ISLNK(st.st_mode) and st.st_mode & statmod.S_ISVTX:
             cand = admin / str(uid)
-            if _ensure_trash_dirs(cand, item_dev, private=True):
+            if _ensure_trash_dirs(cand, item_dev, private=True, preview=preview):
                 return cand, top
     except OSError:
         pass
     cand = top / f".Trash-{uid}"
-    return (cand, top) if _ensure_trash_dirs(cand, item_dev, private=True) else None
+    return (cand, top) if _ensure_trash_dirs(cand, item_dev, private=True, preview=preview) else None
 
 
 def trash_failure(path: Path) -> OSError:
@@ -223,7 +232,7 @@ def trash_failure(path: Path) -> OSError:
                    f"{top / f'.Trash-{os.getuid()}'} owned by UID {os.getuid()} with mode 0700")
 
 
-def require_trash(folder: Path) -> None:
+def require_trash(folder: Path, *, preview: bool = False) -> None:
     """Check both directories before starting watches or applying pending work."""
     path = folder.resolve()
     while True:
@@ -235,9 +244,11 @@ def require_trash(folder: Path) -> None:
             if path == path.parent:
                 raise
             path = path.parent
-    found = _trash_dir_for(path, dev)
+    found = _trash_dir_for(path, dev, preview=preview)
     if found is None:
         raise trash_failure(path)
+    if preview:
+        return  # Only a real sync can probe the trash with a write.
     trash, _ = found
     try:
         for name in ("info", "files"):

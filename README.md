@@ -46,13 +46,19 @@ cd yagds
        local: ~/Pictures
    ```
 
-4. Start syncing in the foreground:
+4. To [preview the sync](docs/user-guide.md#preview-a-sync) before starting yagds, run this optional command.
+
+   ```sh
+   yagds dry-run
+   ```
+
+5. Start syncing in the foreground:
 
    ```sh
    yagds run
    ```
 
-5. Optional: enable and start the systemd user unit that `make install` copied and reloaded:
+6. Optional: enable and start the systemd user unit that `make install` copied and reloaded:
 
    ```sh
    systemctl --user enable --now yagds.service
@@ -69,6 +75,7 @@ cd yagds
 ## Commands
 
 - `yagds account add`, `yagds account list`, `yagds account remove`, `yagds account info`
+- [`yagds dry-run`](docs/user-guide.md#preview-a-sync)
 - `yagds run`
 - `yagds status`
 - `yagds activity`

@@ -13,6 +13,12 @@ The SQLite wrappers (`SettingsDB` and `AccountSyncDB` in `yagds/core/db.py`) pro
 
 During `yagds account add --browser`, the CLI starts a short-lived loopback HTTP server thread (`yagds/drive/auth.py`) to receive the OAuth redirect.
 
+### Dry runs
+
+The optional `yagds dry-run` command runs with the daemon stopped. The command in `yagds/app/dry_run.py` takes a shared lock if the daemon lock file exists. It copies the idle SQLite databases into memory and refuses pending journals, since an immutable SQLite reader cannot see changes in a write-ahead log. Before the first sync it builds an empty account database in memory. Token refreshes update only the settings copy.
+
+The comparison in `yagds/sync/preview.py` joins the saved tree to a fresh Drive listing by Drive ID. The trees have independent node numbers. The preview uses the regular scan planner to identify local moves and the removal planner to check local edits before predicting a trash operation. The scanner skips fragment cleanup and the trash check skips creation and write probes. Neither context starts watchers or dispatches sync work.
+
 ### Startup sequence
 
 1. `yagds run` loads and validates `<config_dir>/config.yaml` using `load_config` (`yagds/core/yaml_config.py`). Invalid YAML, unknown keys, duplicate remote entries, relative paths, or overlapping local paths stop startup before touching any database.

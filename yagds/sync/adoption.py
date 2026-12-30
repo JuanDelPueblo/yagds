@@ -31,6 +31,10 @@ from .fsops import fs_ino, fsync_dir, md5_of, rename_no_replace
 from .gdocs import read_link_file
 
 
+def matches_blob(cl: CloudItem, digest: str) -> bool:
+    return bool(cl.cl_checksum and digest == cl.cl_checksum.lower().removeprefix("md5:"))
+
+
 class AdoptionMixin:
     """Account context methods for local names and adoption."""
 
@@ -214,9 +218,7 @@ class AdoptionMixin:
                 if cand != node_id and (self.db.get_fs_item(cand) is not None or self.db.get_conflict(cand)):
                     continue
                 cand_latest = self.latest_cloud_item(cand) if cand != node_id else latest
-                if cand_latest is None or not cand_latest.cl_checksum:
-                    continue
-                if local_md5 != cand_latest.cl_checksum.lower().removeprefix("md5:"):
+                if cand_latest is None or not matches_blob(cand_latest, local_md5):
                     continue
                 st = path.stat()
                 if (st.st_mtime, st.st_size) != (snap.st_mtime, snap.st_size):

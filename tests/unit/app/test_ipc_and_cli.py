@@ -266,7 +266,7 @@ class TestClickCLICommands(unittest.TestCase):
         import click
         top = sorted(main.commands)
         self.assertEqual(top, [
-            "account", "activity", "completions", "conflict", "error",
+            "account", "activity", "completions", "conflict", "dry-run", "error",
             "run", "status", "sync-now", "version",
         ])
         for removed in ("start", "quit", "pause", "resume", "config", "selective-sync", "ignore-rules"):

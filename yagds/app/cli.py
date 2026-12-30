@@ -134,7 +134,7 @@ def main(
 ) -> None:
     """yagds - Google Drive synchronization CLI and background engine."""
     ctx.ensure_object(dict)
-    cfg_dir = get_config_dir(config_dir)
+    cfg_dir = get_config_dir(config_dir, create=ctx.invoked_subcommand != "dry-run")
     try:
         guard_endpoints(get_endpoints(cfg_dir))
     except TestModeViolation as exc:
@@ -148,6 +148,7 @@ def main(
     ctx.obj["socket_path"] = sock_path
     ctx.obj["json"] = json_output
     ctx.obj["client"] = IPCClient(socket_path=sock_path, config_dir=cfg_dir)
+    ctx.call_on_close(ctx.obj["client"].close)
 
 
 # =============================================================================
@@ -235,6 +236,28 @@ async def _run_foreground_daemon(config_dir: Path, socket_path: Path) -> int:
         logger.info("clean exit")
         runtime.release()
     return 0
+
+
+@main.command("dry-run", help="Preview a sync with yagds stopped. Give remote names from config.yaml "
+              "or omit them to compare all mapped folders. Files and saved sync state remain unchanged.")
+@click.argument("paths", nargs=-1, metavar="[REMOTE]...")
+@click.option("-a", "--account", help="Account email or id.")
+@click.option("--to", type=click.Path(), help="Preview a new local folder for one My Drive folder.")
+@click.option("--show-equal", is_flag=True, help="List matching files in text output.")
+@click.pass_context
+def dry_run_cmd(ctx: click.Context, paths: tuple[str, ...], account: Optional[str],
+                to: Optional[str], show_equal: bool) -> None:
+    from .dry_run import dry_run, render
+
+    try:
+        report = asyncio.run(dry_run(ctx.obj["config_dir"], account, paths, to))
+    except Exception as exc:
+        message = _error_text(exc)
+        if ctx.obj["json"]:
+            _output(ctx, {"error": message})
+            ctx.exit(1)
+        raise click.ClickException(message) from exc
+    _output(ctx, report, None if ctx.obj["json"] else render(report, show_equal))
 
 
 @main.command("run", help="Run the sync daemon in the foreground.")

@@ -15,7 +15,7 @@ Design boundaries:
 - Save native Google Docs files as JSON link files only through `yagds/sync/gdocs.py`.
 - Support `two-way` (default), `download-only`, and `upload-only` per folder. Preserve the direction checks in `yagds/sync/oneway.py` during adoption, normal sync, and mode changes on restart. See [Folder sync modes](docs/user-guide.md#folder-sync-modes) and [the end-to-end tests](tests/e2e/test_oneway_modes.py).
 - Run as a foreground process (`yagds run`) managed by the static systemd user unit at `contrib/yagds.service`.
-- Keep the CLI limited to `account add`, `account list`, `account remove`, `account info`, `run`, `status`, `activity`, `conflict`, `error`, `sync-now`, `version`, and `completions`.
+- Keep the CLI limited to `account add`, `account list`, `account remove`, `account info`, `dry-run`, `run`, `status`, `activity`, `conflict`, `error`, `sync-now`, `version`, and `completions`.
 
 ## Setup
 
@@ -45,14 +45,14 @@ python -m pytest -q -n 16
 ```text
 yagds/
   __init__.py, __main__.py
-  app/     cli.py, ipc.py, headless.py, daemon.py
+  app/     cli.py, dry_run.py, ipc.py, headless.py, daemon.py
   core/    config.py, yaml_config.py, models.py, db.py, ignore.py
   drive/   auth.py, client.py, transfers.py, poller.py
   sync/    engine.py, fswatcher.py, selsync.py, boot.py, ext_tops.py,
            ext_adopt.py, tops.py, base_watch.py, choices.py,
            cloud_updates.py, local_events.py, local_to_cloud.py,
            cloud_to_local.py, changers.py, scan_plan.py,
-           scan_identity.py, conflicts.py, kept.py, fsops.py,
+           scan_identity.py, preview.py, conflicts.py, kept.py, fsops.py,
            gdocs.py, oneway.py, base.py, errors.py, error_notices.py,
            adoption.py, gdlink_add.py, inflight.py, reconcile.py, context.py
 

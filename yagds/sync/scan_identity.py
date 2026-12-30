@@ -440,7 +440,7 @@ class ScanIdentityMixin:
             return None
         return r
 
-    async def _collect(self, top: Path, base: Path) -> Tuple[List[Entry], Set[str]]:
+    async def _collect(self, top: Path, base: Path, *, preview: bool = False) -> Tuple[List[Entry], Set[str]]:
         """Every entry on disk below `top`, folder by folder (each listing
         in a worker thread). Ignored folders are not descended; folders that
         cannot be listed, and entries that cannot be stat'ed, are unknown
@@ -458,6 +458,8 @@ class ScanIdentityMixin:
             d = queue.pop(0)
             listing = await asyncio.to_thread(_list_dir, str(d), delay)
             if listing is None:
+                if preview:
+                    raise OSError(f"Could not list {d}. Check folder permissions and try again.")
                 logger.warning("Cannot list %s; nothing in it is decided in this scan", d)
                 unlisted.add(self._rel(d, base) or "")
                 continue
@@ -472,13 +474,15 @@ class ScanIdentityMixin:
                 if is_temp_download_file(name):
                     # Stale partial downloads (no download can resume them) are deleted.
                     try:
-                        if self.temp_is_stale(name):
+                        if not preview and self.temp_is_stale(name):
                             logger.info("Permanently deleting the stale download temp file %s", p)
                             os.unlink(p)
                     except OSError:
                         pass
                     continue
                 if kind is None:
+                    if preview:
+                        raise OSError(f'Could not inspect {p}. Run the preview again.')
                     # an entry whose stat fails is skipped, never taken as missing.
                     logger.warning("Cannot stat %s; skipping it in this scan", p)
                     unlisted.add(rel)
