@@ -139,6 +139,8 @@ class Preview:
         self.plan = decide("", old.node_id if existing else top, rows, entries, unknown,
                            proof=lambda r, e: bool(r.md5 and self.digest(e) == r.md5))
         self.claimed = set(self.plan.locations.values())
+        self.kept_dirs = {r.path for r in rows if r.is_dir and self.saved.is_cloud_delete_kept(r.node_id)
+                          and self.plan.locations.get(r.node_id) == r.path}
         self.ignored = {}
         if self.plan.of("gone") and self.saved.ignore_matcher.rules:
             # A move into an ignored subtree must never appear as a Drive trash.
@@ -177,13 +179,23 @@ class Preview:
         new names for the removal planner. An incoming move into a deleted
         folder is given back to its original Drive parent instead.
         """
+        # RemoveLocalItem gives back only moves that came from outside
+        # the tree being removed. A move between two of its descendants
+        # is still part of that same trash operation.
+        deleted_dirs = {self.plan.locations[r.node_id] for fid, r in self.tracked.items()
+                        if r.is_dir and fid in self.missing and r.node_id in self.plan.locations}
         restored = []
         for op in self.plan.of("move"):
             fid = self.saved.cloud_id_of(op.node_id)
             dest = self.saved.cloud_id_of(op.parent_id)
-            if dest in self.missing and op.parent_id != self.rows[op.node_id].parent_id:
-                self.held_moves.add(op.node_id)
-                continue
+            if dest in self.missing:
+                root = parent_of(op.path)
+                while parent_of(root) in deleted_dirs:
+                    root = parent_of(root)
+                source = self.plan.locations.get(self.rows[op.node_id].parent_id, "")
+                if source != root and not source.startswith(root + "/"):
+                    self.held_moves.add(op.node_id)
+                    continue
             if fid not in self.missing:
                 continue
             self.saved.db.update_synced_item(node_id=op.node_id, node={"parent_id": op.parent_id},
@@ -341,8 +353,11 @@ class Preview:
         if remote_move and self.upload_only:
             self.reupload(actual)
             return None
-        if row.node_id in self.held_moves:
-            self.add("blocked", actual, "Kept locally because the destination was deleted in Drive", cl)
+        if row.node_id in self.held_moves or self.in_kept_folder(actual):
+            if changed:
+                self.add("conflict", actual, "Edited in Drive and moved into a deleted folder locally", cl)
+            else:
+                self.add("blocked", actual, "Kept locally because the destination was deleted in Drive", cl)
             self.skipped.add(actual)
             return None
         if moved:
@@ -431,8 +446,18 @@ class Preview:
         self.claimed.difference_update([p for p in self.claimed if p == path or p.startswith(path + "/")])
         self.seen.update(r.node_id for r in self.rows.values() if r.path.startswith(path + "/"))
 
+    def in_kept_folder(self, path: str) -> bool:
+        parent = parent_of(path)
+        while parent:
+            if parent in self.kept_dirs:
+                return True
+            parent = parent_of(parent)
+        return False
+
     def local_add(self, e: Entry) -> None:
-        if self.download_only:
+        if self.in_kept_folder(e.path):
+            self.add("blocked", e.path, "Kept locally because the folder was deleted in Drive", folder=e.kind == DIR)
+        elif self.download_only:
             self.add("blocked", e.path, "Download-only folder", side="drive", folder=e.kind == DIR)
         elif e.kind == DIR:
             self.add("create", e.path, "Only on disk", side="drive", folder=True)

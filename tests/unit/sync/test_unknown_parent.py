@@ -7,8 +7,8 @@ import pytest
 
 from yagds.core.models import ConflictCase, NodeRemove, NodeUpdate
 from yagds.drive.poller import resource_from_file
-from yagds.sync.base import RetryLater
-from yagds.sync.cloud_to_local import RemoveLocalItem
+from yagds.sync.base import LMOVE_PREFIX, RetryLater
+from yagds.sync.cloud_to_local import ModifyLocalReg, RemoveLocalItem
 from yagds.sync.mapped_listing import MappedListing
 from . import test_soak_regressions as soak
 
@@ -99,3 +99,19 @@ async def test_removal_rechecks_a_restore_after_polling(account):
     assert await work._confirm_gone(nid) == "alive"
     updates = ctx.handle_cloud_updates.handle_batch.await_args.args[0]
     assert any(isinstance(u, NodeUpdate) and u.parent_id == account.sub_id for u in updates)
+
+
+@pytest.mark.anyio
+async def test_confirmed_move_allows_edit_before_marker_is_cleared(account):
+    ctx, db = account.ctx, account.db
+    nid, path = account._add_synced_file(local_bytes=b"cloud")
+    db.set_sync_pref(f"{LMOVE_PREFIX}{nid}", {"parent": account.sub_id, "name": "note.txt"})
+    edit = dict(id="cl_note.txt", name="note.txt", version="2", mimeType="text/plain",
+                md5Checksum=soak._md5(b"cloud bytes"), size="11")
+    for parent in ("cl_sub", "cl_docs"):
+        db.save_cl_resource(resource_from_file(dict(edit, parents=[parent])), parent_ids=[parent])
+        await ModifyLocalReg("download", nid, ctx).execute()
+        if parent == "cl_sub":
+            assert path.read_bytes() == b"cloud"
+            assert not account.requests
+    assert path.read_bytes() == b"cloud bytes"

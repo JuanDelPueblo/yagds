@@ -591,3 +591,46 @@ def test_rename_within_deleted_subfolder_counts_one_trash(isolated_env, fake_dri
     daemon.wait_idle(ALICE, cycles=5)
     assert (env.data_home / "Trash/files/sub/renamed").read_bytes() == b"same"
     assert (root / "old/edit").read_bytes() == b"after"
+
+
+@pytest.mark.parametrize("dest", ["old", "old/other"])
+def test_move_within_deleted_tree_counts_one_trash(isolated_env, fake_drive_e2e, daemon, dest):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = _synced_tree(env, fake, daemon, {"old/": None, "old/sub/note": b"same", "old/other/": None})
+    (root / "old/sub/note").rename(root / dest / "moved")
+    fake.actor(ALICE).trash(ids["old"])
+    assert _actions(_preview(env, fake)) == [("trash", "local", "old", None)]
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=5)
+    trash = env.data_home / "Trash/files"
+    assert list(trash.iterdir()) == [trash / "old"]
+    assert (trash / dest / "moved").read_bytes() == b"same"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_later_preview_of_kept_files(isolated_env, fake_drive_e2e, daemon, edited):
+    env, fake = isolated_env, fake_drive_e2e
+    root = env.sync_root
+    ids = _synced_tree(env, fake, daemon, {"old/": None, "source/note": b"same", "source/stay": b"same"})
+    (root / "source/note").rename(root / "old/moved")
+    (root / "old/extra").write_bytes(b"extra")
+    actor = fake.actor(ALICE)
+    actor.trash(ids["old"])
+    if edited:
+        actor.modify(ids["source/note"], b"after")
+    report = _preview(env, fake)
+    assert report["totals"]["conflict" if edited else "blocked"] == 1
+    fake.clear_log()
+    daemon.start()
+    daemon.wait_idle(ALICE, cycles=6)
+    assert not _downloads(fake)
+    assert (root / "old/moved").read_bytes() == b"same"
+    conflicts = daemon.ipc("get_conflicts")
+    assert [c["cl_id"] for c in conflicts] == ([ids["source/note"]] if edited else [])
+    daemon.stop()
+    later = _preview(env, fake)
+    assert later["totals"]["move"] == later["totals"]["upload"] == 0
+    blocked = {i["path"] for i in later["folders"][0]["items"] if i["action"] == "blocked"}
+    assert blocked == ({"old/extra"} if edited else {"old/moved", "old/extra"})
+    assert later["totals"]["conflict"] == int(edited)

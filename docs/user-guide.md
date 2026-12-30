@@ -86,7 +86,7 @@ Authorize your account first. You can preview a sync before the first run or bet
    systemctl --user start yagds.service
    ```
 
-If you move a file into a folder that was deleted in Drive while yagds was stopped, the preview marks the move as blocked. The next sync keeps the local file and leaves the Drive copy at its original location.
+If you move a file into a folder that was deleted in Drive while yagds was stopped, the preview marks the move as blocked. The next sync keeps the local file and leaves the Drive copy at its original location. If the Drive copy also changed, the default policy reports a conflict. Later previews mark files kept in a deleted folder as blocked until you move them into a synced folder or resolve the conflict.
 
 A real sync checks both sides again. Edits after the preview, changes to access permissions or a failed write can affect the result.
 
